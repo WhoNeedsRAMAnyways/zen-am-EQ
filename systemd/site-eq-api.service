@@ -1,0 +1,8 @@
+[Unit]
+Description=Site EQ localhost API for the Zen extension
+After=site-eq.service
+[Service]
+ExecStart=/usr/bin/python3 @REPO@/service/site_eq_server.py
+Restart=on-failure
+[Install]
+WantedBy=default.target

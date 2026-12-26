@@ -1,0 +1,6 @@
+{
+  "rules": [
+    { "name": "Apple Music", "match": "Apple Music", "regex": false }
+  ],
+  "preset": "flat"
+}

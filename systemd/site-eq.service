@@ -1,0 +1,9 @@
+[Unit]
+Description=Site EQ stream router
+After=pipewire.service pipewire-pulse.service wireplumber.service site-eq-sink.service
+[Service]
+ExecStart=%h/.local/bin/site-eq daemon
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=default.target

@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+
+# Secrets and per-user runtime data (these normally live in ~/.config/site-eq, but never commit them)
+token
+state.json
+auto.json
+profiles.json
+settings.json
+.env
+*.log
+
+# Test output
+.pytest_cache/
+.coverage
+htmlcov/
+coverage.xml
+.venv/
+
+# Extension build output
+*.xpi
+*.zip
+web-ext-artifacts/
+.web-ext-config.*
+node_modules/
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python tests (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: tests/requirements.txt
+      - run: pip install -r tests/requirements.txt
+      # Unit + integration tests. Everything PipeWire/MPRIS-related is faked, so no audio stack is needed.
+      - run: pytest
+
+  javascript:
+    name: Extension tests (node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [20, 22]
+    defaults:
+      run:
+        working-directory: tests/js
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: tests/js/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -S warning install.sh
+      - name: Python compiles
+        run: python -m compileall -q service tests/python && python -c "import ast; ast.parse(open('bin/site-eq').read())"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: web-ext lint (Firefox add-on validator)
+        run: npx --yes web-ext@8 lint --source-dir extension --warnings-as-errors
+
+  nix:
+    name: Nix flake
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      - run: nix flake check --print-build-logs
+      - run: nix build .#extension .#default --print-build-logs
+
+  package-extension:
+    name: Build extension zip
+    needs: [python, javascript, lint]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npx --yes web-ext@8 build --source-dir extension --artifacts-dir dist --overwrite-dest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-music-eq-extension-unsigned
+          path: dist/*.zip
+          if-no-files-found: error

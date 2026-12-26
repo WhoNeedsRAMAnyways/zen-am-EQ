@@ -1,0 +1,9 @@
+[Unit]
+Description=Site EQ virtual sink (PipeWire filter-chain)
+After=pipewire.service wireplumber.service
+Requires=pipewire.service
+[Service]
+ExecStart=/usr/bin/pipewire -c %h/.config/site-eq/filter-chain.conf
+Restart=on-failure
+[Install]
+WantedBy=default.target

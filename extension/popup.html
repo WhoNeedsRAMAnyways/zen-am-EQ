@@ -1,0 +1,68 @@
+<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="popup.css">
+<body>
+<div id="err" hidden></div>
+<section class="card" id="pair" hidden>
+  <div class="cardHead"><span>Connect to Site EQ</span></div>
+  <div class="hint" style="margin:0 0 6px">One-time setup. In a terminal run <code>cat ~/.config/site-eq/token</code> and paste the result:</div>
+  <div class="inline"><input id="token" placeholder="paste token"><button id="saveToken">Connect</button></div>
+</section>
+<header>
+  <div class="title">Apple Music EQ</div>
+  <div id="status" class="pill">connecting…</div>
+</header>
+
+<section class="card">
+  <div class="sliderRow">
+    <span class="lab">Volume</span>
+    <input id="vol" type="range" min="0" max="150" step="1">
+    <output id="volOut">–</output>
+  </div>
+  <div class="sliderRow">
+    <span class="lab">Preamp</span>
+    <input id="pre" type="range" min="-12" max="6" step="0.5">
+    <output id="preOut">–</output>
+  </div>
+  <div class="hint">Volume goes above 100% for quiet tracks. Lower the preamp if boosting EQ bands causes distortion.</div>
+</section>
+
+<section class="card">
+  <div class="cardHead"><span>Equalizer</span><button id="reset" class="ghost" title="Set all bands to 0 dB">Reset</button></div>
+  <canvas id="curve" width="380" height="70"></canvas>
+  <div id="bands"></div>
+  <div class="hint">Drag, scroll, or use arrow keys. Double-click a band to zero it.</div>
+</section>
+
+<section class="card">
+  <div class="cardHead"><span>Presets</span></div>
+  <div id="presets" class="chips"></div>
+  <div class="inline"><input id="saveName" placeholder="Save current as…"><button id="save">Save</button></div>
+</section>
+
+<section class="card">
+  <div class="cardHead"><span>Track profiles</span></div>
+  <div id="nowPlaying" class="hint" style="margin:0 0 6px">Nothing playing on Apple Music.</div>
+  <div class="inline">
+    <button id="saveSong" style="flex:1">Save for this song</button>
+    <button id="saveArtist" style="flex:1">Save for this artist</button>
+  </div>
+  <div class="hint">Saves the current EQ. It applies automatically whenever that song or artist plays (song beats artist beats genre). After a profiled track, the EQ goes back to what you had.</div>
+  <div id="profiles" class="chips" style="margin-top:6px"></div>
+</section>
+
+<section class="card">
+  <label class="toggle"><input type="checkbox" id="autoGenre"><span class="cardHead" style="margin:0">Auto EQ by genre</span></label>
+  <div id="autoStatus" class="hint">Off. When on, each new track's artist and title is sent to Apple's iTunes Search API to find its genre, then the matching preset is applied. Results are cached on this machine.</div>
+</section>
+
+<section class="card">
+  <div class="cardHead"><span>Routed to EQ</span></div>
+  <div id="rules" class="chips"></div>
+  <div class="inline"><input id="ruleText" placeholder="Tab title contains…"><button id="addRule">Add</button></div>
+  <button id="addTab" class="ghost wide">Use current tab's title</button>
+</section>
+
+<section class="card">
+  <div class="cardHead"><span>Playing now</span></div>
+  <ul id="streams"></ul>
+</section>
+<script src="popup.js"></script>

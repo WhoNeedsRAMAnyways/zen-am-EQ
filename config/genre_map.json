@@ -1,0 +1,18 @@
+{
+  "_comment": "iTunes primaryGenreName -> preset name (see presets.json). Exact match first, then substring. Unmapped genres leave the EQ alone.",
+  "map": {
+    "Rock": "Rock", "Alternative": "Rock", "Hard Rock": "Rock", "Punk": "Rock", "Indie Rock": "Rock", "Grunge": "Rock",
+    "Metal": "Metal", "Heavy Metal": "Metal",
+    "Pop": "Pop", "K-Pop": "Pop", "Latin": "Pop", "Indie Pop": "Pop",
+    "Hip-Hop/Rap": "Hip-Hop", "Rap": "Hip-Hop", "Hip-Hop": "Hip-Hop", "Trap": "Hip-Hop",
+    "R&B/Soul": "R&B", "R&B": "R&B", "Soul": "R&B",
+    "Dance": "Electronic", "Electronic": "Electronic", "House": "Electronic", "Techno": "Electronic", "Dubstep": "Electronic",
+    "Jazz": "Jazz", "Blues": "Jazz",
+    "Classical": "Classical", "Opera": "Classical",
+    "Singer/Songwriter": "Acoustic", "Folk": "Acoustic", "Acoustic": "Acoustic",
+    "Country": "Country",
+    "Lo-Fi": "Lo-fi", "Chill": "Lo-fi",
+    "Spoken Word": "Podcast", "Podcasts": "Podcast", "Comedy": "Podcast"
+  },
+  "url_match": "music.apple.com"
+}

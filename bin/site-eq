@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""site-eq: route browser streams by tab title into a 'Site EQ' sink, and control its EQ live.
+  site-eq daemon            run the router (used by the systemd service)
+  site-eq list              show current streams and whether they are routed
+  site-eq band N DB         set band N (1-10) gain in dB   (31 62 125 250 500 1k 2k 4k 8k 16k)
+  site-eq freq N HZ [Q]     retune band N
+  site-eq preamp DB         preamp/trim in dB (use negative to avoid clipping)
+  site-eq preset NAME       apply preset from presets.json   |  site-eq save NAME
+  site-eq status            show current EQ values
+"""
+import json, os, re, subprocess, sys, threading, time, urllib.parse, urllib.request
+CFG=os.environ.get("SITE_EQ_CONFIG") or os.path.expanduser("~/.config/site-eq"); STATE=CFG+"/state.json"
+SINK="site_eq"
+def sh(*a): return subprocess.run(a,capture_output=True,text=True).stdout
+def load(n): return json.load(open(f"{CFG}/{n}.json"))
+def state():
+    try: return json.load(open(STATE))
+    except Exception: return {"preamp_db":0,"gains":[0]*10,"freqs":[31,62,125,250,500,1000,2000,4000,8000,16000],"q":[1.0]*10}
+_nid={"id":None,"t":0}
+def node_id():
+    if _nid["id"] is not None and time.time()-_nid["t"]<15: return _nid["id"]
+    for o in json.loads(sh("pw-dump")):
+        if o.get("info",{}).get("props",{}).get("node.name")==SINK: _nid.update(id=o["id"],t=time.time()); return o["id"]
+def push(params):
+    nid=node_id()
+    if nid is None: sys.exit("Site EQ sink not found (restart pipewire to load its config)")
+    subprocess.run(["pw-cli","s",str(nid),"Props","{ params = [ "+" ".join(params)+" ] }"],capture_output=True)
+def apply(s,persist=True):
+    p=[]
+    for ch in "LR":
+        p+= [f'"pre{ch}:Mult"', f'{10**(s["preamp_db"]/20):.5f}']
+        for i in range(10):
+            p+= [f'"eq{ch}{i+1}:Gain"',str(float(s["gains"][i])),f'"eq{ch}{i+1}:Freq"',str(float(s["freqs"][i])),f'"eq{ch}{i+1}:Q"',str(float(s["q"][i]))]
+    push(p)
+    if persist: json.dump(s,open(STATE,"w"),indent=1)
+_gen=[0]
+def ramp(target,secs=None):
+    """Glide the preamp and all bands to `target` (smoothstep, in dB) instead of jumping. A newer ramp cancels an older one."""
+    secs=settings().get("ramp_seconds",1.0) if secs is None else secs
+    cur=state(); _gen[0]+=1; me=_gen[0]
+    n=max(1,int(secs/0.05)) if secs>0 else 1
+    for i in range(1,n+1):
+        if _gen[0]!=me: return            # superseded
+        k=i/n; k=k*k*(3-2*k)
+        s=dict(cur); s["preamp_db"]=cur["preamp_db"]+(target["preamp_db"]-cur["preamp_db"])*k
+        s["gains"]=[a+(b-a)*k for a,b in zip(cur["gains"],target["gains"])]
+        apply(s,persist=(i==n))
+        if i<n: time.sleep(secs/n)
+def inputs():
+    try: return json.loads(sh("pactl","-f","json","list","sink-inputs"))
+    except Exception: return []
+def wanted(name,rules):
+    for r in rules:
+        try:
+            if (re.search(r["match"],name) if r.get("regex") else r["match"].lower() in name.lower()): return True
+        except re.error: continue          # one bad regex must not break routing for every other rule
+    return False
+def route_once(sinks_cache={}):
+    rules=load("rules")["rules"]
+    sinks=json.loads(sh("pactl","-f","json","list","sinks")); idx={s["name"]:s["index"] for s in sinks}
+    if SINK not in idx: return
+    for i in inputs():
+        name=i.get("properties",{}).get("media.name","")
+        on = i["sink"]==idx[SINK]
+        want = wanted(name,rules)
+        if want and not on: sh("pactl","move-sink-input",str(i["index"]),SINK)
+        elif on and not want and i.get("properties",{}).get("application.process.binary") in ("zen-bin","firefox"):
+            sh("pactl","move-sink-input",str(i["index"]),"@DEFAULT_SINK@")
+
+# ---------- opt-in auto EQ by genre ----------
+SETTINGS=CFG+"/settings.json"; AUTO=CFG+"/auto.json"; GCACHE=os.environ.get("SITE_EQ_GENRE_CACHE") or os.path.expanduser("~/.cache/site-eq-genres.json")
+def settings():
+    try: return json.load(open(SETTINGS))
+    except Exception: return {"auto_genre": False}
+def write_auto(d): json.dump(d,open(AUTO,"w"))
+def now_playing(url_match):
+    """Current track from MPRIS (only if the player's page URL contains url_match)."""
+    for p in sh("playerctl","-l").split():
+        out=sh("playerctl","-p",p,"metadata","--format","{{status}}\t{{artist}}\t{{title}}\t{{album}}\t{{xesam:url}}").rstrip("\n").split("\t")
+        if len(out)==5 and out[0]=="Playing" and url_match in out[4] and out[2]:
+            return {"artist":out[1],"title":out[2],"album":out[3]}
+def norm(x): return re.sub(r"[^a-z0-9]+"," ",re.sub(r"\(.*?\)|\[.*?\]","",x.lower())).strip()
+def lookup_genre(t):
+    key=norm(t["artist"])+"|"+norm(t["title"])
+    try: cache=json.load(open(GCACHE))
+    except Exception: cache={}
+    if key in cache: return cache[key]
+    q=urllib.parse.urlencode({"term":t["artist"]+" "+t["title"],"entity":"song","media":"music","limit":10})
+    with urllib.request.urlopen(ITUNES+"?"+q,timeout=6) as r: res=json.load(r)["results"]
+    genre=None
+    for x in res:   # prefer a result whose title and artist both match
+        if norm(x["trackName"]).startswith(norm(t["title"])[:20]) and norm(t["artist"].split(",")[0]) in norm(x["artistName"]):
+            genre=x["primaryGenreName"]; break
+    if genre is None and res: genre=res[0]["primaryGenreName"]
+    if genre: cache[key]=genre; os.makedirs(os.path.dirname(GCACHE),exist_ok=True); json.dump(cache,open(GCACHE,"w"))
+    return genre
+def preset_for(genre,gmap):
+    m={k.lower():v for k,v in gmap["map"].items()}
+    if genre.lower() in m: return m[genre.lower()]
+    for k,v in sorted(m.items(),key=lambda kv:-len(kv[0])):
+        if k in genre.lower(): return v
+ITUNES=os.environ.get("SITE_EQ_ITUNES_URL") or "https://itunes.apple.com/search"   # overridable for tests
+PROFILES=CFG+"/profiles.json"
+def profiles():
+    try: return json.load(open(PROFILES))
+    except Exception: return {"songs":{},"artists":{}}
+def apply_snap(p):
+    t={"preamp_db":p["preamp_db"],"gains":list(p["gains"])}
+    threading.Thread(target=ramp,args=(t,),daemon=True).start()
+def find_profile(t):
+    P=profiles(); sk=norm(t["artist"])+"|"+norm(t["title"]); full=norm(t["artist"]); first=norm(re.split(r",|&| feat\.? | and ",t["artist"])[0])
+    if sk in P["songs"]: return "song",P["songs"][sk]
+    for a in (full,first):
+        if a in P["artists"]: return "artist",P["artists"][a]
+def auto_tick(st):
+    if time.time()-st.get("t",0)<2: return
+    st["t"]=time.time()
+    gmap=load("genre_map"); t=now_playing(gmap.get("url_match","music.apple.com"))
+    if not t:
+        if st.get("key"): st["key"]=None; write_auto({"track":None})
+        return
+    key=t["artist"]+"|"+t["title"]
+    if key==st.get("key") or st.get("busy"): return
+    st["key"]=key
+    first=re.split(r",|&| feat\.? | and ",t["artist"])[0]
+    base={"track":t["title"],"artist":t["artist"],"songKey":norm(t["artist"])+"|"+norm(t["title"]),"artistKey":norm(first)}
+    prof=find_profile(t); had=st.get("had_profile"); st["had_profile"]=bool(prof)
+    if prof:                                   # 1) song / artist profile (local, no network)
+        if "base" not in st: cur=state(); st["base"]={"preamp_db":cur["preamp_db"],"gains":list(cur["gains"])}
+        apply_snap(prof[1]); write_auto({**base,"applied":{"kind":prof[0],"label":prof[1].get("label","")}}); return
+    if had:                                    # leaving a profiled track: restore what you had before
+        apply_snap(st.pop("base",None) or load("presets")["flat"])
+    st.pop("base",None)
+    if not settings().get("auto_genre"):
+        write_auto({**base,"applied":None}); return
+    st["busy"]=True                            # 2) opt-in genre lookup (network)
+    def work():
+        try:
+            g=lookup_genre(t); pr=preset_for(g,gmap) if g else None
+            if pr and pr in load("presets"): apply_snap(load("presets")[pr])
+            write_auto({**base,"genre":g,"preset":pr,"applied":{"kind":"genre","label":pr} if pr else None})
+        except Exception as e:
+            st["key"]=None; write_auto({**base,"error":str(e)})
+        finally: st["busy"]=False
+    threading.Thread(target=work,daemon=True).start()
+def band_no(a,i):
+    try: n=int(a[i])
+    except (IndexError,ValueError): sys.exit("band must be a number from 1 to 10")
+    if not 1<=n<=10: sys.exit("band must be a number from 1 to 10")
+    return n-1
+def num(a,i,what):
+    try: return float(a[i])
+    except (IndexError,ValueError): sys.exit(f"{what} must be a number")
+def main():
+    a=sys.argv[1:]
+    if not a: print(__doc__); return
+    c=a[0]
+    if c=="daemon":
+        ast={}
+        apply(state())
+        while True:
+            try: route_once()
+            except Exception as e: print(e,flush=True)
+            try: auto_tick(ast)
+            except Exception as e: print('auto:',e,flush=True)
+            time.sleep(1)
+    elif c=="list":
+        sinks={s["index"]:s["name"] for s in json.loads(sh("pactl","-f","json","list","sinks"))}
+        for i in inputs(): print(("EQ  " if sinks.get(i["sink"])==SINK else "    "),i["index"],i["properties"].get("application.name"),"|",i["properties"].get("media.name"))
+    elif c=="band": s=state(); n=band_no(a,1); s["gains"][n]=num(a,2,"gain"); apply(s)
+    elif c=="freq": s=state(); n=band_no(a,1); s["freqs"][n]=num(a,2,"frequency"); s["q"][n]=num(a,3,"Q") if len(a)>3 else s["q"][n]; apply(s)
+    elif c=="preamp": s=state(); s["preamp_db"]=num(a,1,"preamp"); apply(s)
+    elif c=="preset":
+        if len(a)<2: sys.exit("usage: site-eq preset NAME")
+        P=load("presets")
+        if a[1] not in P: sys.exit(f"no such preset: {a[1]} (have: {', '.join(P)})")
+        ramp({"preamp_db":P[a[1]]["preamp_db"],"gains":P[a[1]]["gains"]})
+    elif c=="save":
+        if len(a)<2 or not a[1].strip(): sys.exit("usage: site-eq save NAME")
+        s=state(); p=load("presets"); p[a[1]]={"preamp_db":s["preamp_db"],"gains":s["gains"]}; json.dump(p,open(CFG+"/presets.json","w"),indent=1)
+    elif c=="status": print(json.dumps(state(),indent=1))
+    else: print(__doc__)
+if __name__=="__main__": main()
