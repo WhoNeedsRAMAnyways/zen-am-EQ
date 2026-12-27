@@ -1,0 +1,58 @@
+name: Release
+
+# Push a tag like v1.0.1 to build, sign (Mozilla, "unlisted") and publish the extension on a GitHub Release.
+# Needs two repository secrets: AMO_JWT_ISSUER and AMO_JWT_SECRET
+# (from https://addons.mozilla.org/developers/addon/api/key/).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write        # create the release and upload the signed file
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sign-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must match the extension version
+        run: |
+          v=$(python3 -c "import json; print(json.load(open('extension/manifest.json'))['version'])")
+          if [ "v$v" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match extension/manifest.json version $v. Bump the version, then re-tag."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Lint
+        run: npx --yes web-ext@8 lint --source-dir extension --warnings-as-errors
+
+      - name: Sign with Mozilla (unlisted)
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$WEB_EXT_API_KEY" ] || [ -z "$WEB_EXT_API_SECRET" ]; then
+            echo "::error::Add the AMO_JWT_ISSUER and AMO_JWT_SECRET repository secrets first."; exit 1
+          fi
+          npx --yes web-ext@8 sign --source-dir extension --channel unlisted \
+            --artifacts-dir signed --approval-timeout 1800000
+          ls -l signed
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          xpi=$(ls signed/*.xpi | head -n1)
+          cp "$xpi" "apple-music-eq-${GITHUB_REF_NAME}.xpi"
+          gh release create "$GITHUB_REF_NAME" "apple-music-eq-${GITHUB_REF_NAME}.xpi" \
+            --title "$GITHUB_REF_NAME" --generate-notes
