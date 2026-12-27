@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""Miniplayer popout for the Waybar module, modelled on the iOS lock-screen player.
+
+Big rounded cover art, then a frosted card with title / artist, a seekable progress bar with elapsed and remaining
+time, and transport buttons. The two outer buttons are the EQ extras: the star saves an EQ profile for this song,
+the sliders button opens the EQ menu. Colors come from HyDE's waybar theme.
+
+  site-eq-popup          toggle the popup (run again, or press Esc, to close). It stays open when the mouse
+                         leaves it, so focus-follows-mouse setups don't make it vanish.
+  site-eq-popup --demo   neutral demo data, for screenshots (SITE_EQ_DEMO_OUT=file.png saves one and exits)
+"""
+import importlib.machinery, importlib.util, os, re, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_l = importlib.machinery.SourceFileLoader("site_eq_waybar", os.path.join(HERE, "site-eq-waybar"))
+wb = importlib.util.module_from_spec(importlib.util.spec_from_loader("site_eq_waybar", _l)); _l.exec_module(wb)
+
+DEMO = "--demo" in sys.argv
+RUN = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+PIDFILE = os.path.join(RUN, "site-eq-popup.pid")
+COVER = int(os.environ.get("SITE_EQ_POPUP_WIDTH", "380"))
+
+
+def fmt_time(s):
+    s = max(0, int(s)); return f"{s // 60}:{s % 60:02d}"
+
+
+def timing(player):
+    """(position_seconds, length_seconds) from MPRIS; length 0 when unknown."""
+    try:
+        pos = float(wb.sh("playerctl", "-p", player, "position").strip() or 0)
+        length = int(wb.sh("playerctl", "-p", player, "metadata", "mpris:length").strip() or 0) / 1e6
+    except ValueError: return 0.0, 0.0
+    return pos, length
+
+
+def click_anchor(width):
+    """Where to open: centered under the pointer (you just clicked the bar pill), on the monitor it's on.
+    Returns (gdk-monitor geometry x, y, w, h, left_margin) or None when Hyprland info isn't available."""
+    import json
+    try:
+        cur = json.loads(wb.sh("hyprctl", "cursorpos", "-j")); mons = json.loads(wb.sh("hyprctl", "monitors", "-j"))
+    except ValueError: return None
+    for m in mons:
+        mw, mh = m["width"] / m.get("scale", 1), m["height"] / m.get("scale", 1)
+        if m["x"] <= cur["x"] < m["x"] + mw and m["y"] <= cur["y"] < m["y"] + mh:
+            left = int(cur["x"] - m["x"] - width / 2)
+            return m["x"], m["y"], int(max(8, min(left, mw - width - 8)))
+    return None
+
+
+def write_clock(cfg, elapsed, playing, now=None):
+    """After a seek, set the shared song clock to `elapsed` seconds so the daemon and the next poll agree."""
+    import json
+    path = os.path.join(cfg, "clock.json")
+    try: c = json.load(open(path))
+    except (OSError, ValueError): return
+    c["elapsed"] = float(elapsed); c["since"] = (time.time() if now is None else now) if playing else None
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f: json.dump(c, f)
+    os.replace(tmp, path)
+
+
+def song_times(auto, clock, t, raw_pos, raw_live, now=None):
+    """(elapsed, duration, t0) for the current song, or (None, 0, None) if we never saw it start.
+    Preferred: the browser's position, if it is actually advancing (it follows seeks), measured from where it was at
+    the song's start. Otherwise the daemon's own clock, which counts time since the song began and stops on pause.
+    The duration only comes from the opt-in iTunes lookup: the browser's own length isn't the song's."""
+    now = time.time() if now is None else now
+    if clock.get("id") is None or t.get("id") != clock["id"]: return None, 0.0, None
+    dur = float(auto.get("duration") or 0) if auto.get("songKey") and auto.get("track") == t["title"] else 0.0
+    m0 = clock.get("mpris0")
+    if raw_live and m0 is not None and raw_pos is not None and raw_pos >= 1.0:
+        return max(0.0, raw_pos - m0 if raw_pos >= m0 - 1 else raw_pos), dur, m0
+    el = clock.get("elapsed", 0.0) + (now - clock["since"] if clock.get("since") is not None else 0.0)
+    # a browser position stuck near 0 means "song-relative": seeking to x seconds is simply position x
+    return max(0.0, el), dur, (m0 if m0 is not None and m0 >= 1.0 else 0.0)
+
+
+class SongClock:
+    """The popup's local song clock. Ticks on its own between polls (the player reports whole seconds), freezes on
+    pause, and re-syncs only when a fresh reading disagrees with it (a seek, a new song)."""
+    def __init__(self): self.pos, self.t, self.playing, self.length = 0.0, None, False, 0.0
+
+    def est(self, now=None):
+        now = time.monotonic() if now is None else now
+        return self.pos + ((now - self.t) if self.playing and self.t is not None else 0.0)
+
+    def shown(self, now=None):
+        e = self.est(now); return min(e, self.length) if self.length else e
+
+    def sync(self, pos, length, playing, now=None):
+        now = time.monotonic() if now is None else now; est = self.est(now)
+        if self.t is not None and self.playing != playing: self.pos, self.t, self.playing = est, now, playing   # freeze / continue exactly here
+        elif self.t is None or abs(pos - est) > 1.3 or length != self.length: self.pos, self.t, self.playing = pos, now, playing
+        self.length = length
+
+    def seek(self, x, now=None):
+        """Move to x seconds in (kept inside the song). Returns (new position, offset from where we were)."""
+        now = time.monotonic() if now is None else now
+        x = max(0.0, min(x, self.length - 0.5) if self.length else x)
+        delta = x - self.est(now); self.pos, self.t = x, now
+        return x, delta
+
+    def skip(self, d, now=None): return self.seek(self.est(now) + d, now)
+
+
+def theme_css():
+    """HyDE's generated waybar colors (main-fg, main-bg, wb-act-bg, ...), with fallbacks."""
+    css = ""
+    try: css = open(os.path.expanduser("~/.config/waybar/theme.css")).read()
+    except OSError: pass
+    have = set(re.findall(r"@define-color\s+([\w-]+)", css))
+    fallback = {"main-fg": "#DCD7BA", "main-bg": "#16161D", "wb-act-bg": "#7E9CD8", "wb-act-fg": "#1F1F28"}
+    css += "".join(f"@define-color {k} {v};\n" for k, v in fallback.items() if k not in have)
+    return css + """
+window.popup { background: transparent; }
+.shell { background: alpha(@main-bg, 0.92); border: 1px solid alpha(@main-fg, 0.22); border-radius: 26px; padding: 14px; }
+.card { background: alpha(@main-fg, 0.07); border: 1px solid alpha(@main-fg, 0.12); border-radius: 20px; padding: 12px 16px 10px 16px; }
+.title { color: @main-fg; font-weight: 700; font-size: 17px; }
+.artist { color: alpha(@main-fg, 0.6); font-size: 16px; }
+.time { color: alpha(@main-fg, 0.55); font-size: 12px; font-weight: 600; }
+scale trough { min-height: 6px; border-radius: 3px; background: alpha(@main-fg, 0.22); }
+scale highlight { border-radius: 3px; background: alpha(@main-fg, 0.75); }
+scale slider { min-width: 1px; min-height: 1px; margin: 0; background: transparent; border: none; box-shadow: none; }
+button.ctl { background: transparent; border: none; box-shadow: none; color: @main-fg; padding: 0 2px; min-width: 0; }
+button.hint { background: alpha(@wb-act-bg, 0.18); border: none; box-shadow: none; border-radius: 10px; padding: 3px 10px; margin-top: 6px; color: @main-fg; font-size: 12px; }
+button.hint:hover { background: alpha(@wb-act-bg, 0.32); }
+button.time { background: transparent; border: none; box-shadow: none; padding: 0 2px; min-height: 0; min-width: 0; }
+button.time:hover { background: alpha(@main-fg, 0.12); border-radius: 8px; }
+button.ctl:hover { background: alpha(@main-fg, 0.12); border-radius: 14px; }
+button.ctl.big { font-size: 36px; padding: 0 8px; }
+button.ctl.mid { font-size: 26px; padding: 0 6px; }
+button.ctl.txt { font-size: 13px; padding: 0 6px; font-weight: 700; color: alpha(@main-fg, 0.75); }
+button.ctl.side { font-size: 18px; padding: 0 6px; color: alpha(@main-fg, 0.6); }
+.cover-empty { color: alpha(@main-fg, 0.4); }
+""" + (".shell { background: @main-bg; }\n" if os.environ.get("SITE_EQ_DEMO_OUT") else "")      # opaque for screenshots
+
+
+def main():
+    # toggle: a running instance gets closed instead of opening a second one
+    if not DEMO:
+        try:
+            pid = int(open(PIDFILE).read())
+            os.kill(pid, 15); return
+        except (OSError, ValueError): pass
+
+    import gi
+    gi.require_version("Gtk", "3.0"); gi.require_version("Gdk", "3.0"); gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+    layer = None
+    try:
+        gi.require_version("GtkLayerShell", "0.1"); from gi.repository import GtkLayerShell as layer
+    except (ValueError, ImportError): pass
+
+    prov = Gtk.CssProvider(); prov.load_from_data(theme_css().encode())
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    win.set_title("Apple Music EQ"); win.set_resizable(False); win.set_app_paintable(True)
+    win.get_style_context().add_class("popup")
+    vis = win.get_screen().get_rgba_visual()
+    if vis: win.set_visual(vis)
+    if layer and layer.is_supported():
+        layer.init_for_window(win)
+        layer.set_layer(win, layer.Layer.OVERLAY)
+        layer.set_anchor(win, layer.Edge.TOP, True); layer.set_anchor(win, layer.Edge.LEFT, True)
+        spot = None if DEMO else click_anchor(COVER + 30)
+        left = 12
+        if spot:
+            disp = Gdk.Display.get_default()
+            for i in range(disp.get_n_monitors()):
+                g = disp.get_monitor(i).get_geometry()
+                if (g.x, g.y) == (spot[0], spot[1]): layer.set_monitor(win, disp.get_monitor(i))
+            left = spot[2]
+        layer.set_margin(win, layer.Edge.TOP, 6); layer.set_margin(win, layer.Edge.LEFT, left)
+        layer.set_keyboard_mode(win, layer.KeyboardMode.ON_DEMAND)
+        layer.set_namespace(win, "site-eq-popup")
+
+    shell = Gtk.Box(); shell.get_style_context().add_class("shell"); win.add(shell)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12); box.set_size_request(COVER, -1)
+    shell.pack_start(box, True, True, 0)
+
+    # ---- cover art ----
+    cover = Gtk.DrawingArea(); cover.set_size_request(COVER, COVER); box.pack_start(cover, False, False, 0)
+    C = SongClock()
+    S = {"pix": None, "art": None, "player": None, "seeking": False, "known": True, "t0": None, "raw": None}
+
+    def draw_cover(w, cr):
+        import math
+        r, x, y, size = 22, 0, 0, COVER
+        cr.new_sub_path()
+        for cx, cy, a0 in ((x + size - r, y + r, -90), (x + size - r, y + size - r, 0), (x + r, y + size - r, 90), (x + r, y + r, 180)):
+            cr.arc(cx, cy, r, math.radians(a0), math.radians(a0 + 90))
+        cr.close_path(); cr.clip_preserve()
+        if S["pix"]:
+            Gdk.cairo_set_source_pixbuf(cr, S["pix"], 0, 0); cr.paint()
+        else:
+            cr.set_source_rgba(1, 1, 1, 0.08); cr.fill()
+            cr.set_source_rgba(1, 1, 1, 0.35); cr.select_font_face("Symbols Nerd Font Mono"); cr.set_font_size(COVER * 0.35)
+            ext = cr.text_extents("󰝚"); cr.move_to((size - ext.width) / 2 - ext.x_bearing, (size + ext.height) / 2 - ext.y_bearing - ext.height); cr.show_text("󰝚")
+        return False
+    cover.connect("draw", draw_cover)
+
+    # ---- card ----
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2); card.get_style_context().add_class("card"); box.pack_start(card, False, False, 0)
+    title = Gtk.Label(); title.get_style_context().add_class("title"); title.set_ellipsize(3); title.set_max_width_chars(28)
+    artist = Gtk.Label(); artist.get_style_context().add_class("artist"); artist.set_ellipsize(3); artist.set_max_width_chars(30)
+    card.pack_start(title, False, False, 0); card.pack_start(artist, False, False, 0)
+
+    prog = Gtk.Box(spacing=10); prog.set_margin_top(10); card.pack_start(prog, False, False, 0)
+    elapsed = Gtk.Label(label="0:00")
+    remain = Gtk.Button(label="-0:00"); remain.set_relief(Gtk.ReliefStyle.NONE)
+    for l in (elapsed, remain): l.get_style_context().add_class("time")
+    bar = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 1, 0.001); bar.set_draw_value(False); bar.set_hexpand(True); bar.set_sensitive(True)
+    prog.pack_start(elapsed, False, False, 0); prog.pack_start(bar, True, True, 0); prog.pack_start(remain, False, False, 0)
+
+    hint = Gtk.Button(); hint.set_relief(Gtk.ReliefStyle.NONE); hint.get_style_context().add_class("hint")
+    hint.set_no_show_all(True); card.pack_start(hint, False, False, 0)
+    row = Gtk.Box(spacing=0, homogeneous=True); row.set_margin_top(4); card.pack_start(row, False, False, 0)
+
+    def btn(glyph, cls, tip, fn):
+        b = Gtk.Button(label=glyph); b.set_relief(Gtk.ReliefStyle.NONE); b.set_tooltip_text(tip)
+        ctx = b.get_style_context(); ctx.add_class("ctl"); ctx.add_class(cls); b.connect("clicked", lambda _b: fn()); row.pack_start(b, False, False, 0); return b
+
+    def act(*cmd):
+        if DEMO: return
+        subprocess.run(["playerctl", "-p", S["player"], *cmd], capture_output=True)
+    def save_song():
+        if DEMO: return
+        wb.do({"cmd": "saveProfile", "kind": "song"}, "Saved EQ profile for this song")
+    def open_menu():
+        win.destroy()
+        if not DEMO: subprocess.Popen([sys.executable, os.path.join(HERE, "site-eq-waybar"), "menu"], start_new_session=True)
+
+    def seek_to(x):
+        """Jump to x seconds into the song. A *relative* seek (current spot -> x), so it works whatever the browser's
+        own clock says (it can be stuck at 0 or at the song's length). Our clock follows, so it doesn't snap back."""
+        x, delta = C.seek(x)
+        if DEMO: return render()
+        act("position", f"{abs(delta):.3f}{'+' if delta >= 0 else '-'}")
+        write_clock(wb.core.CFG, x, C.playing)
+        render()
+
+    def skip(d):
+        if not S["known"]: return
+        x, delta = C.skip(d)
+        if not DEMO:
+            act("position", f"{abs(delta):.3f}{'+' if delta >= 0 else '-'}")       # relative: right even if the browser's clock is odd
+            write_clock(wb.core.CFG, x, C.playing)
+        render()
+
+    def skip_btn(d, tip):
+        """A circular arrow with the number inside: counter-clockwise for back, mirrored for forward."""
+        import math
+        b = Gtk.Button(); b.set_relief(Gtk.ReliefStyle.NONE); b.set_tooltip_text(tip); b.get_style_context().add_class("ctl")
+        da = Gtk.DrawingArea(); da.set_size_request(34, 34); b.add(da)
+
+        def draw(w, cr):
+            W, H = w.get_allocated_width(), w.get_allocated_height()
+            ctx = w.get_style_context(); c = ctx.get_color(Gtk.StateFlags.NORMAL)
+            cr.set_source_rgba(c.red, c.green, c.blue, 0.78 if True else 1)
+            cx, cy, r = W / 2, H / 2 + 1, min(W, H) * 0.34
+            cr.save()
+            if d > 0: cr.translate(W, 0); cr.scale(-1, 1)                    # forward = mirror image of back
+            a0, a1 = math.radians(-110), math.radians(200)                    # ring open at the upper left
+            cr.set_line_width(2.6); cr.set_line_cap(1)                         # round caps
+            cr.arc(cx, cy, r, a0 + 0.08, a1); cr.stroke()
+            px, py = cx + r * math.cos(a0), cy + r * math.sin(a0)              # arrowhead at the start, pointing counter-clockwise
+            dx, dy = math.sin(a0), -math.cos(a0); nx, ny = -dy, dx
+            tip = (px + dx * 5.5, py + dy * 5.5); l1 = (px - dx * 3 + nx * 4.6, py - dy * 3 + ny * 4.6); l2 = (px - dx * 3 - nx * 4.6, py - dy * 3 - ny * 4.6)
+            cr.move_to(*tip); cr.line_to(*l1); cr.line_to(*l2); cr.close_path(); cr.fill()
+            cr.restore()
+            cr.select_font_face("sans-serif", 0, 1); cr.set_font_size(W * 0.30)
+            e = cr.text_extents("10"); cr.move_to(cx - e.width / 2 - e.x_bearing, cy - e.height / 2 - e.y_bearing); cr.show_text("10")
+            return False
+        da.connect("draw", draw)
+        b.connect("clicked", lambda _b: skip(d)); row.pack_start(b, False, False, 0)
+
+    btn("󰓎", "side", "Save this EQ as the profile for this song", save_song)
+    skip_btn(-10, "Back 10 seconds"); 
+    btn("󰒮", "mid", "Previous", lambda: act("previous"))
+    play = btn("󰏤", "big", "Play / pause", lambda: act("play-pause"))
+    btn("󰒭", "mid", "Next", lambda: act("next"))
+    skip_btn(10, "Forward 10 seconds")
+    btn("󰕾", "side", "EQ menu", open_menu)
+
+    # ---- live data ----
+    def refresh():
+        if DEMO:
+            t = {"player": "demo", "title": "Midnight Drive", "artist": "Neon Harbor", "album": "Night Shift", "status": "Playing", "art": ""}; pos, length = 97.0, (0.0 if os.environ.get("SITE_EQ_DEMO_NOLEN") else 206.0)
+        else:
+            t = wb.now_playing()
+            if not t: GLib.idle_add(win.destroy); return False
+            raw, _ = timing(t["player"])
+            live = S["raw"] is not None and abs(raw - S["raw"]) > 0.2 and t["status"] == "Playing"; S["raw"] = raw
+            pos, length, t0 = song_times(wb.core.jload("auto", {}), wb.core.jload("clock", {}), {**t, "id": t["artist"] + "|" + t["title"]}, raw, live)
+            S["known"] = pos is not None; S["t0"] = t0   # t0 None: seeks can't be mapped back onto the browser's clock
+            pos = pos or 0.0
+        S["player"] = t["player"]
+        title.set_text(t["title"]); artist.set_text(t["artist"] or t["album"])
+        play.set_label("󰏤" if t["status"] == "Playing" else "󰐊")
+        path = os.environ.get("SITE_EQ_DEMO_ART", "") if DEMO else wb.art_path(t)
+        if path != S["art"]:
+            S["art"] = path; S["pix"] = None
+            if path:
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file(path); w, h = pb.get_width(), pb.get_height(); sc = COVER / min(w, h)
+                    pb = pb.scale_simple(int(w * sc) + 1, int(h * sc) + 1, GdkPixbuf.InterpType.BILINEAR)
+                    S["pix"] = pb.new_subpixbuf((pb.get_width() - COVER) // 2, (pb.get_height() - COVER) // 2, COVER, COVER)
+                except Exception: S["pix"] = None
+            cover.queue_draw()
+        # between polls the local clock keeps ticking on its own, so the numbers don't stutter at the player's 1s resolution
+        C.sync(pos, length, t["status"] == "Playing")
+        render()
+        return True
+
+    def render():
+        pos = C.shown()
+        if not S["seeking"]:
+            bar.set_value(pos / C.length if C.length else 0)
+        if not S["known"]:
+            elapsed.set_text("–:––"); remain.set_label(""); bar.set_value(0); return True
+        elapsed.set_text(fmt_time(pos))
+        bar.set_sensitive(bool(C.length))
+        if C.length: hint.hide()
+        else:
+            on = bool(wb.core.jload("settings", {}).get("track_times"))
+            hint.set_label("Looking up the song length…" if on else "Show end time and enable seeking: look up the song length")
+            hint.set_tooltip_text(None if on else "Sends this song's artist and title to Apple's iTunes Search API (the same lookup as Auto EQ by genre). Off until you click.")
+            hint.set_sensitive(not on); hint.show()
+        if C.length:
+            remain.set_label("-" + fmt_time(C.length - pos)); remain.set_tooltip_text(None)
+        else:
+            remain.set_label("–:––")
+            remain.set_tooltip_text("End time needs the song length. Click to turn on Song length lookup "
+                                    "(sends artist + title to Apple's iTunes Search API for each new song)."
+                                    if not wb.core.jload("settings", {}).get("track_times") else "Looking up the song length…")
+        return True
+
+    def on_seek(_w, _s, value):
+        if not (S["known"] and C.length): return False
+        seek_to(max(0.0, min(1.0, value)) * C.length)
+        return False
+
+    def on_remain():
+        if DEMO or C.length: return
+        if not wb.core.jload("settings", {}).get("track_times"):
+            wb.do({"cmd": "trackTimes", "on": True}, "Song length lookup on. The end time appears within a few seconds.")
+            render()
+    remain.connect("clicked", lambda _b: on_remain())
+    hint.connect("clicked", lambda _b: on_remain())
+    bar.connect("change-value", on_seek)
+
+    # ---- closing ----
+    def close(*_):
+        Gtk.main_quit()
+    win.connect("destroy", lambda *_: Gtk.main_quit())
+    win.connect("key-press-event", lambda _w, e: close() if e.keyval == Gdk.KEY_Escape else None)
+    getattr(GLib, "unix_signal_add")(GLib.PRIORITY_DEFAULT, 15, lambda: close() or False)
+    if not DEMO: open(PIDFILE, "w").write(str(os.getpid()))
+
+    refresh(); GLib.timeout_add(1000, refresh); GLib.timeout_add(250, render)
+    win.show_all()
+    if layer and layer.is_supported() and not os.environ.get("SITE_EQ_DEMO_OUT"):
+        # pop out of the bar: slide down ~18px while fading in
+        steps = {"n": 0}
+        win.set_opacity(0.0); layer.set_margin(win, layer.Edge.TOP, -12)
+        def pop():
+            steps["n"] += 1; k = steps["n"] / 10; e = 1 - (1 - k) ** 3
+            win.set_opacity(e); layer.set_margin(win, layer.Edge.TOP, int(-12 + 18 * e))
+            return steps["n"] < 10
+        GLib.timeout_add(16, pop)
+    if os.environ.get("SITE_EQ_SMOKE"):
+        def smoke():
+            """Headless self-check (tests): report what the window shows, then click through skip / seek."""
+            import json as _j
+            r = {"title": title.get_text(), "artist": artist.get_text(), "elapsed": elapsed.get_text(), "remain": remain.get_label(),
+                 "hint": hint.get_visible(), "bar": bar.get_sensitive(), "buttons": len(row.get_children()), "play": play.get_label()}
+            if S["known"]:
+                skip(10); r["after_skip"] = elapsed.get_text(); skip(-10); r["after_back"] = elapsed.get_text()
+                if C.length: seek_to(C.length * 0.5); r["after_seek"] = elapsed.get_text(); r["remain_after_seek"] = remain.get_label()
+            print(_j.dumps(r), flush=True); Gtk.main_quit(); return False
+        GLib.timeout_add(600, smoke)
+    out = os.environ.get("SITE_EQ_DEMO_OUT")
+    if out:
+        def snap():
+            import json
+            for mon in json.loads(subprocess.run(["hyprctl", "layers", "-j"], capture_output=True, text=True).stdout).values():
+                for lv in mon["levels"].values():
+                    for l in lv:
+                        if l["namespace"] == "site-eq-popup":
+                            subprocess.run(["grim", "-g", f'{l["x"]},{l["y"]} {l["w"]}x{l["h"]}', out])
+            Gtk.main_quit(); return False
+        GLib.timeout_add(1200, snap)
+    try: Gtk.main()
+    finally:
+        try: os.remove(PIDFILE)
+        except OSError: pass
+
+
+if __name__ == "__main__":
+    main()

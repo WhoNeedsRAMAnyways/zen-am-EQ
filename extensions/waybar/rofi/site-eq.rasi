@@ -1,0 +1,33 @@
+/* Menu theme for site-eq-waybar. Colors come from HyDE's generated theme (~/.config/rofi/theme.rasi),
+   so it follows your wallpaper/theme automatically. If that file is missing, the fallbacks below apply. */
+* {
+    main-fg:  #DCD7BAFF;
+    main-bg:  #1F1F28E6;
+    main-br:  #957FB8FF;
+    main-ex:  #7FB4C2CC;
+    select-fg: #1F1F28FF;
+    select-bg: #7E9CD8FF;
+}
+@import "~/.config/rofi/theme.rasi"
+
+configuration { show-icons: false; }
+
+window {
+    location: north west;
+    anchor: north west;
+    x-offset: 12px;
+    y-offset: 40px;
+    width: 400px;
+    background-color: @main-bg;
+    border: 2px;
+    border-color: @main-br;
+    border-radius: 14px;
+}
+mainbox { background-color: transparent; padding: 10px; spacing: 8px; children: [ "inputbar", "listview" ]; }
+inputbar { background-color: transparent; border: 0 0 1px 0; border-color: @main-br; padding: 4px 6px 8px 6px; spacing: 8px; children: [ "prompt", "entry" ]; }
+prompt { background-color: transparent; text-color: @select-bg; }
+entry { background-color: transparent; text-color: @main-fg; placeholder: "type a value or filter…"; placeholder-color: @main-ex; }
+listview { background-color: transparent; lines: 10; fixed-height: false; scrollbar: false; spacing: 2px; }
+element { padding: 6px 10px; border-radius: 8px; background-color: transparent; text-color: @main-fg; }
+element selected.normal { background-color: @select-bg; text-color: @select-fg; }
+element-text { background-color: transparent; text-color: inherit; }

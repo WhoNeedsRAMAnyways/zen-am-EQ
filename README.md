@@ -29,7 +29,7 @@ A small browser extension gives you a proper UI for it, right in the toolbar and
 - [Features](#features)
 - [How it works](#how-it-works)
 - [Install](#install) · [NixOS](#nixos)
-- [Using it](#using-it)
+- [Using it](#using-it) · [Waybar miniplayer](#waybar-miniplayer)
 - [Configuration](#configuration)
 - [Privacy](#privacy)
 - [Development](#development)
@@ -151,6 +151,33 @@ site-eq save mine         # save the current curve as a preset
 site-eq status            # current EQ as JSON
 ```
 
+## Waybar miniplayer
+
+An optional [Waybar](https://github.com/Alexays/Waybar) module in [`extensions/waybar`](extensions/waybar). It puts the cover art, previous / play-pause / next and the current track in a bar pill. Click it and a lock-screen-style player pops out of the bar. It follows your [HyDE](https://github.com/HyDE-Project/HyDE) theme colors.
+
+<div align="center"><img src="docs/miniplayer.png" width="300" alt="The popout miniplayer: cover art, title, progress, transport buttons"></div>
+
+```sh
+./install.sh --waybar     # any Waybar: links the scripts and prints the config to add
+./install.sh --hyde       # HyDE: also adds the pill to your bar, the module file and theme-following styling
+```
+
+`--hyde` is idempotent and keeps a backup of your original `config.jsonc` (`config.jsonc.amq-backup`). HyDE regenerates `config.jsonc` on every layout switch, which would drop the pill, so `--hyde` also installs a small systemd user path unit (`site-eq-waybar-guard`) that notices the replacement and puts the miniplayer back about a second later. It works with HyDE's pill layouts and falls back to a plain group on others. Skip it with `--no-guard`; remove it with `systemctl --user disable --now site-eq-waybar-guard.path`. Needs `rofi` and `libnotify`; the popout also needs PyGObject with GTK3 and gtk-layer-shell (Arch: `python-gobject gtk3 gtk-layer-shell`).
+
+| On the bar | Does |
+|---|---|
+| Click title or cover | Open / close the popout |
+| Right-click title | EQ menu (rofi): presets, bands, preamp, volume, save or delete profiles, auto-genre and song-length toggles, reset |
+| Middle-click title | Play / pause |
+| Scroll | Volume ±5% |
+| Prev / play / next buttons | Transport |
+
+The popout has a progress bar you can click or drag to seek, −10 / +10 second buttons, a star that saves the current EQ as this song's profile, and an EQ-menu button. Clicking the end time turns on the song-length lookup (see below) if it's off. It stays open when the pointer leaves it. Esc, or clicking the pill again, closes it.
+
+**About the times.** The browser's media clock runs across gapless songs, so its raw position and length don't match the song you hear. The daemon records the clock at the start of each song and the popout shows time since then, which is accurate to about a second or two, and exact once playing. The song *length* isn't available locally, so remaining time needs the opt-in **Song length lookup** (toggle in the EQ menu; off by default). It sends artist and title to Apple's iTunes Search API for each new song, and results are cached. Without it, the popout shows elapsed time only.
+
+On NixOS the package ships `site-eq-waybar` and `site-eq-popup` with their dependencies, and the files are under `libexec/apple-music-eq/extensions/waybar`.
+
 ## Configuration
 
 Everything lives in `~/.config/site-eq/`.
@@ -160,30 +187,31 @@ Everything lives in `~/.config/site-eq/`.
 | `rules.json` | Which tab titles are routed. `match` is a substring, or a regex with `"regex": true`. |
 | `presets.json` | Presets (`preamp_db` + 10 `gains`). Your saved presets are added here. |
 | `genre_map.json` | Maps an iTunes genre name to a preset. Edit it to taste. |
-| `settings.json` | `{"ramp_seconds": 1.0}` sets the glide time (`0` = instant). `auto_genre` is set from the popup. |
+| `settings.json` | `{"ramp_seconds": 1.0}` sets the glide time (`0` = instant). `auto_genre` is set from the popup; `track_times` from the Waybar menu. |
 | `profiles.json` | Your song and artist profiles. |
 | `token` | The pairing secret (mode 600). |
 
 ## Privacy
 
 - **Everything runs locally.** The API binds to `127.0.0.1` only and requires a random token plus a matching `Host` header. CORS is limited to `moz-extension://` origins, so websites can't reach it.
-- **Auto EQ by genre is the only feature that uses the network, and it's off by default.** When enabled, each new track's **artist and title** are sent to Apple's public iTunes Search API to look up a genre (nothing else: not the album, URL, or account). Results are cached in `~/.cache/site-eq-genres.json`, so each track is looked up once. Track profiles use local data only.
+- **Auto EQ by genre is the only feature that uses the network, and it's off by default.** When enabled, each new track's **artist and title** are sent to Apple's public iTunes Search API to look up a genre (nothing else: not the album, URL, or account). Results are cached in `~/.cache/site-eq-genres.json`, so each track is looked up once. Track profiles use local data only, whatever else is enabled.
 - The extension itself makes no remote requests and requests no host permissions beyond `127.0.0.1` and `music.apple.com`.
+- **Song length lookup** (Waybar miniplayer, off by default) is a separate opt-in that sends the same artist and title to the same API, for each new song, to learn its length.
 - Your profiles and token never leave your machine.
 
 ## Development
 
 ```sh
-pytest                                  # Python unit + integration tests (fake PipeWire/MPRIS, no audio stack needed)
+pytest                                  # Python unit + integration tests (fake PipeWire/MPRIS/rofi, no audio stack needed)
 pytest -m "not slow"                    # skip the end-to-end tests that run the daemon and server as real processes
 (cd tests/js && npm ci && npm test)     # extension tests: popup, on-page button, background script (jsdom)
 npx web-ext lint --source-dir extension # Firefox add-on validator
 nix flake check                         # NixOS module + package + tests in the Nix sandbox
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all of it on every push and pull request: Python 3.10 to 3.13, Node 20 and 22, `shellcheck`, `web-ext lint`, the Nix flake, and it builds the unsigned extension zip as an artifact.
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs all of it on every push and pull request: Python 3.10 to 3.13, Node 20 and 22, `shellcheck` on both installers, `web-ext lint`, the Nix flake, and it builds the unsigned extension zip as an artifact.
 
-The tests don't touch your real audio or config. They run the real CLI, router and HTTP server against fake `pactl` / `pw-cli` / `pw-dump` / `playerctl` tools, and a local stub stands in for the iTunes API.
+The tests don't touch your real audio, config, bar or network. They run the real CLI, router, HTTP server and Waybar scripts against fake `pactl` / `pw-cli` / `pw-dump` / `playerctl` / `rofi` / `notify-send` / `pkill` tools, in a temporary config folder, and a scripted stand-in replaces the iTunes API (real network access is blocked in tests). The installers and the HyDE patcher run against throwaway home directories. The popout player is also tested as a real window: with `xvfb-run` and PyGObject installed, a headless run builds the actual GTK window, reads what it shows and clicks through skip and seek (those tests skip when either is missing).
 
 ## Limitations
 

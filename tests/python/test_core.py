@@ -319,3 +319,10 @@ def test_snapshot_works_with_no_config_files(core, cli, env):
 
 def test_jload_default(core, env):
     assert core.jload("missing", {"x": 1}) == {"x": 1}
+
+
+def test_track_times_toggle_persists(core, env):
+    core.handle({"cmd": "trackTimes", "on": True})
+    assert env.read("settings")["track_times"] is True
+    core.handle({"cmd": "trackTimes", "on": False})
+    assert env.read("settings")["track_times"] is False

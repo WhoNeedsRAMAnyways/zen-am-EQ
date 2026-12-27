@@ -1,0 +1,56 @@
+{
+  // Miniplayer pill:  [cover] [prev] [play/pause] [artist – title] [next]
+  // Click the title or cover for the popout player. Right-click the title for the EQ menu, middle-click to play/pause,
+  // scroll for volume. (The popout has an EQ-menu button too.)
+  "group/apple-music-eq": {
+    "orientation": "inherit",
+    "modules": [
+      "image#apple-music-eq-art",
+      "custom/apple-music-eq-prev",
+      "custom/apple-music-eq-play",
+      "custom/apple-music-eq",
+      "custom/apple-music-eq-next"
+    ]
+  },
+  "image#apple-music-eq-art": {
+    "exec": "site-eq-waybar art",
+    "size": 26,
+    "interval": 3,
+    "signal": 8,
+    "tooltip": false,
+    "on-click": "site-eq-popup"
+  },
+  "custom/apple-music-eq": {
+    "exec": "site-eq-waybar",
+    "return-type": "json",
+    "format": "{}",
+    "interval": 2,
+    "signal": 8,
+    "tooltip": true,
+    "on-click": "site-eq-popup",
+    "on-click-right": "site-eq-waybar menu",
+    "on-click-middle": "site-eq-waybar playpause",
+    "on-scroll-up": "site-eq-waybar volume +5",
+    "on-scroll-down": "site-eq-waybar volume -5"
+  },
+  "custom/apple-music-eq-play": {
+    "exec": "site-eq-waybar",
+    "return-type": "json",
+    "format": "{icon}",
+    "format-icons": { "playing": "󰏤", "paused": "󰐊", "idle": "󰐊" },
+    "interval": 2,
+    "signal": 8,
+    "tooltip": false,
+    "on-click": "site-eq-waybar playpause"
+  },
+  "custom/apple-music-eq-prev": {
+    "format": "󰒮",
+    "tooltip": false,
+    "on-click": "site-eq-waybar previous"
+  },
+  "custom/apple-music-eq-next": {
+    "format": "󰒭",
+    "tooltip": false,
+    "on-click": "site-eq-waybar next"
+  }
+}

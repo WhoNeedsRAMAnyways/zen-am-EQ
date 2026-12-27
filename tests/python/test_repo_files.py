@@ -213,13 +213,14 @@ def test_install_script_is_executable_with_strict_mode():
     assert os.access(P("install.sh"), os.X_OK) and INSTALL.startswith("#!/usr/bin/env bash") and "set -euo pipefail" in INSTALL
 
 
-def test_install_script_syntax():
-    assert subprocess.run(["bash", "-n", P("install.sh")]).returncode == 0
+@pytest.mark.parametrize("script", ["install.sh", "extensions/waybar/install.sh"])
+def test_install_script_syntax(script):
+    assert subprocess.run(["bash", "-n", P(script)]).returncode == 0
 
 
 @pytest.mark.skipif(not shutil.which("shellcheck"), reason="shellcheck not installed")
 def test_install_script_shellcheck():
-    r = subprocess.run(["shellcheck", "-S", "warning", P("install.sh")], capture_output=True, text=True)
+    r = subprocess.run(["shellcheck", "-S", "warning", P("install.sh"), P("extensions/waybar/install.sh")], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
 
 
@@ -342,8 +343,17 @@ def test_every_popup_command_is_handled_by_the_service():
     assert popup_commands() <= core_commands() | {"get"}, popup_commands() - core_commands()
 
 
-def test_every_service_command_is_used_by_the_popup():
-    assert core_commands() <= popup_commands() | {"freq", "save"}, core_commands() - popup_commands()
+def waybar_commands():
+    src = read("extensions", "waybar", "bin", "site-eq-waybar")
+    return set(re.findall(r'"cmd": "(\w+)"', src))
+
+
+def test_every_service_command_is_used_by_the_popup_or_waybar():
+    assert core_commands() <= popup_commands() | waybar_commands() | {"freq", "save"}, core_commands() - popup_commands() - waybar_commands()
+
+
+def test_waybar_sends_only_commands_the_service_handles():
+    assert waybar_commands() <= core_commands(), waybar_commands() - core_commands()
 
 
 def test_popup_sends_only_known_presets():
@@ -432,7 +442,7 @@ def test_no_personal_data_in_repo():
 
 def test_no_stray_files_in_repo_root():
     allowed = {"bin", "config", "extension", "service", "systemd", "tests", "docs", ".github", ".gitignore", ".git", "install.sh", "LICENSE",
-               "README.md", "pytest.ini", "flake.nix", "flake.lock", "nix", ".pytest_cache", ".venv", "package.json", "package-lock.json", "node_modules"}
+               "README.md", "pytest.ini", "flake.nix", "extensions", "flake.lock", "nix", ".pytest_cache", ".venv", "package.json", "package-lock.json", "node_modules"}
     assert set(os.listdir(REPO)) <= allowed, set(os.listdir(REPO)) - allowed
 
 

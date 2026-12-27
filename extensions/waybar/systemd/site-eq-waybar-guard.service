@@ -1,0 +1,7 @@
+[Unit]
+Description=Re-apply the Apple Music EQ miniplayer to the Waybar config
+
+[Service]
+Type=oneshot
+# let HyDE finish its own write/restart first; the patch is a no-op when the miniplayer is already there
+ExecStart=/bin/sh -c 'sleep 1; exec /usr/bin/env python3 @W@/hyde_patch.py --config-dir @CFG@ --reload --quiet'

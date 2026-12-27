@@ -340,3 +340,156 @@ def test_genre_application_survives_missing_genre_map_url_match(se, env, sync_sn
         if not st.get("busy"): break
         time.sleep(0.02)
     assert sync_snap
+
+
+
+# ---------------------------------------------------------------- song start + length (Waybar miniplayer)
+def clock(env): return env.read("clock")
+
+
+def test_clock_starts_when_a_song_is_first_seen(se, env):
+    env.set_players(firefox=player("Artist", "Song", position=0.00001))
+    se.update_clock("music.apple.com", now=1000.0)
+    c = clock(env)
+    assert c["id"] == "Artist|Song" and c["player"] == "firefox" and c["since"] == 1000.0 and c["elapsed"] == 1.0
+
+
+def test_clock_counts_through_ticks_without_rewriting(se, env):
+    env.set_players(firefox=player("A", "S", position=5))
+    se.update_clock("music.apple.com", now=1000.0); first = clock(env)
+    se.update_clock("music.apple.com", now=1010.0)
+    assert clock(env) == first                                  # still playing: nothing to record
+
+
+def test_clock_freezes_on_pause_and_continues_on_resume(se, env):
+    env.set_players(firefox=player("A", "S", position=5))
+    se.update_clock("music.apple.com", now=1000.0)
+    env.set_players(firefox=player("A", "S", status="Paused"))
+    se.update_clock("music.apple.com", now=1030.0)
+    c = clock(env); assert c["since"] is None and c["elapsed"] == 31.0
+    se.update_clock("music.apple.com", now=1090.0)                  # still paused, a minute later
+    assert clock(env)["elapsed"] == 31.0
+    env.set_players(firefox=player("A", "S", position=40))
+    se.update_clock("music.apple.com", now=1100.0)
+    c = clock(env); assert c["since"] == 1100.0 and c["elapsed"] == 31.0
+
+
+def test_clock_resets_on_a_new_song(se, env):
+    env.set_players(firefox=player("A", "One", position=5)); se.update_clock("music.apple.com", now=1000.0)
+    env.set_players(firefox=player("A", "Two", position=0.00001)); se.update_clock("music.apple.com", now=1200.0)
+    c = clock(env); assert c["id"] == "A|Two" and c["elapsed"] == 1.0 and c["since"] == 1200.0
+
+
+def test_clock_freezes_when_the_player_disappears(se, env):
+    env.set_players(firefox=player("A", "S", position=5)); se.update_clock("music.apple.com", now=1000.0)
+    env.set_players(); se.update_clock("music.apple.com", now=1020.0)
+    c = clock(env); assert c["since"] is None and c["elapsed"] == 21.0
+
+
+def test_clock_ignores_other_sites_and_keeps_working_with_a_stuck_position(se, env):
+    env.set_players(spotify=player("A", "S", url="https://open.spotify.com/x", position=5))
+    se.update_clock("music.apple.com", now=1000.0)
+    assert not env.exists("clock")
+    env.set_players(firefox=player("A", "S", position=0.000005))     # a browser that reports ~0 forever
+    se.update_clock("music.apple.com", now=1000.0); se.update_clock("music.apple.com", now=1050.0)
+    assert clock(env)["since"] == 1000.0                             # the daemon's clock doesn't depend on that position
+
+
+def test_auto_tick_drives_the_clock(se, env, sync_snap):
+    env.set_players(firefox=player("Artist", "Song", position=3))
+    se.auto_tick({})
+    assert clock(env)["id"] == "Artist|Song"
+
+
+def test_track_times_off_means_no_network_even_with_a_profile(se, env, sync_snap, monkeypatch):
+    import urllib.request
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("network used"))
+    env.settings(ramp_seconds=0, auto_genre=True)
+    env.write("profiles", {"songs": {}, "artists": {"artist": {"label": "Artist", "preamp_db": 0, "gains": [1] * 10}}})
+    env.set_players(firefox=player("Artist", "Song", position=5))
+    se.auto_tick({})
+    assert "duration" not in env.read("auto")
+
+
+def _stub_itunes(monkeypatch, ms=480000, calls=None):
+    import io, json, urllib.request
+    def fake(url, timeout=0):
+        if calls is not None: calls.append(url)
+        return io.StringIO(json.dumps({"results": [{"trackName": "Song", "artistName": "Artist", "primaryGenreName": "Pop", "trackTimeMillis": ms}]}))
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+
+
+def test_track_times_on_adds_duration_for_profiled_track(se, env, sync_snap, monkeypatch):
+    calls = []; _stub_itunes(monkeypatch, 480000, calls)
+    env.settings(ramp_seconds=0, track_times=True)
+    env.write("profiles", {"songs": {}, "artists": {"artist": {"label": "Artist", "preamp_db": 0, "gains": [1] * 10}}})
+    env.set_players(firefox=player("Artist", "Song", position=5))
+    se.auto_tick({})
+    import time
+    for _ in range(100):
+        if env.read("auto").get("duration"): break
+        time.sleep(0.05)
+    assert env.read("auto")["duration"] == 480.0 and len(calls) == 1
+    assert "term=Artist+Song" in calls[0]                           # only artist + title are sent
+
+
+def test_duration_is_cached_and_not_refetched(se, env, monkeypatch):
+    calls = []; _stub_itunes(monkeypatch, 200000, calls)
+    t = {"artist": "Artist", "title": "Song"}
+    assert se.lookup_duration(t) == 200.0 and se.lookup_duration(t) == 200.0
+    assert len(calls) == 1
+
+
+def test_genre_lookup_also_stores_the_duration_for_free(se, env, monkeypatch):
+    calls = []; _stub_itunes(monkeypatch, 123000, calls)
+    se.lookup_genre({"artist": "Artist", "title": "Song"})
+    assert se.lookup_duration({"artist": "Artist", "title": "Song"}) == 123.0 and len(calls) == 1
+
+
+def test_duration_lookup_failure_is_silent(se, env):
+    se.merge_duration({"artist": "A", "title": "B"}, "a|b")            # network is blocked in tests; must not raise
+
+
+def test_duration_not_written_for_a_song_that_already_ended(se, env, monkeypatch):
+    _stub_itunes(monkeypatch)
+    env.write("auto", {"songKey": "someone else|other"})
+    se.merge_duration({"artist": "Artist", "title": "Song"}, "artist|song")
+    assert "duration" not in env.read("auto")
+
+
+def test_merge_without_fetch_uses_only_the_cache(se, env, monkeypatch):
+    calls = []; _stub_itunes(monkeypatch, 99000, calls)
+    env.write("auto", {"songKey": "artist|song"})
+    se.merge_duration({"artist": "Artist", "title": "Song"}, "artist|song", fetch=False)
+    assert "duration" not in env.read("auto") and calls == []
+    import json, os
+    os.makedirs(os.path.dirname(se.DCACHE), exist_ok=True); json.dump({"artist|song": 150.0}, open(se.DCACHE, "w"))
+    se.merge_duration({"artist": "Artist", "title": "Song"}, "artist|song", fetch=False)
+    assert env.read("auto")["duration"] == 150.0 and calls == []
+
+
+def test_missing_length_is_cached_so_itunes_is_not_asked_again(se, env, monkeypatch):
+    import io, json, urllib.request
+    n = []
+    def fake(url, timeout=0):
+        n.append(url); return io.StringIO(json.dumps({"results": [{"trackName": "Song", "artistName": "Artist", "primaryGenreName": "Pop"}]}))
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    t = {"artist": "Artist", "title": "Song"}
+    assert not se.lookup_duration(t) and not se.lookup_duration(t)
+    assert len(n) == 1
+
+
+def test_enabling_length_lookup_mid_song_fetches_it_once(se, env, sync_snap, monkeypatch):
+    calls = []; _stub_itunes(monkeypatch, 144000, calls)
+    env.set_players(firefox=player("Artist", "Song", position=5))
+    st = {}; se.auto_tick(st)
+    assert calls == [] and "duration" not in env.read("auto")           # off: nothing was sent
+    env.settings(ramp_seconds=0, track_times=True)
+    import time
+    for _ in range(3):
+        st["t"] = 0; se.auto_tick(st)
+        time.sleep(0.2)
+    for _ in range(100):
+        if env.read("auto").get("duration"): break
+        time.sleep(0.05)
+    assert env.read("auto")["duration"] == 144.0 and len(calls) == 1

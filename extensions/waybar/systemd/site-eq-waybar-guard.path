@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-add the Apple Music EQ miniplayer when HyDE regenerates the Waybar config (layout switch)
+
+[Path]
+PathChanged=@CFG@/config.jsonc
+Unit=site-eq-waybar-guard.service
+
+[Install]
+WantedBy=default.target

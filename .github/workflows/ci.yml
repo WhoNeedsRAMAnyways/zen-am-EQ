@@ -29,6 +29,11 @@ jobs:
           cache: pip
           cache-dependency-path: tests/requirements.txt
       - run: pip install -r tests/requirements.txt
+      # Virtual display + system PyGObject/GTK3/gtk-layer-shell: lets the popout-player window tests run for real.
+      # (They use the system python3; without these packages they skip.)
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 libgtk-layer-shell0
       # Unit + integration tests. Everything PipeWire/MPRIS-related is faked, so no audio stack is needed.
       - run: pytest
 
@@ -58,9 +63,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -S warning install.sh
+        run: shellcheck -S warning install.sh extensions/waybar/install.sh
       - name: Python compiles
-        run: python -m compileall -q service tests/python && python -c "import ast; ast.parse(open('bin/site-eq').read())"
+        run: |
+          python -m compileall -q service tests/python extensions/waybar/hyde_patch.py
+          python - <<'PY'
+          import ast
+          for f in ("bin/site-eq", "extensions/waybar/bin/site-eq-waybar", "extensions/waybar/bin/site-eq-popup"):
+              ast.parse(open(f).read(), filename=f)
+          PY
       - uses: actions/setup-node@v4
         with:
           node-version: 22

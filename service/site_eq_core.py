@@ -50,6 +50,8 @@ def handle(m):
         run(CLI, "save", name)
     elif c == "autoGenre":
         s = jload("settings", {}); s["auto_genre"] = bool(m["on"]); json.dump(s, open(f"{CFG}/settings.json", "w"))
+    elif c == "trackTimes":
+        s = jload("settings", {}); s["track_times"] = bool(m["on"]); json.dump(s, open(f"{CFG}/settings.json", "w"))
     elif c in ("saveProfile", "deleteProfile"):
         P = jload("profiles", {"songs": {}, "artists": {}}); a = jload("auto", {}); grp = "songs" if m["kind"] == "song" else "artists"
         if m["kind"] not in ("song", "artist"): raise ValueError("kind must be song or artist")

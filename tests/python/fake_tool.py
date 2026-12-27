@@ -53,16 +53,31 @@ elif tool == "pw-dump":
         out.append({"id": st["node_id"], "info": {"props": {"node.name": "site_eq"}}})
     out.append({"id": 1, "info": {"props": {"node.name": "something_else"}}})
     print(json.dumps(out))
+elif tool == "rofi":
+    # records the menu it was shown; answers with st["rofi_answer"] (None = the user pressed Esc)
+    open(os.environ["FAKE_LOG"] + ".rofi", "w").write(sys.stdin.read())
+    if st.get("rofi_answer") is None: sys.exit(1)
+    print(st["rofi_answer"])
+elif tool in ("notify-send", "pkill"):
+    pass  # the call log is the assertion
 elif tool == "pw-cli":
     pass  # parameter pushes are visible in the call log
 elif tool == "playerctl":
     if args == ["-l"]:
         for name in st["players"]:
             print(name)
+    elif args[0] == "-p" and args[2] == "position":
+        print(st["players"].get(args[1], {}).get("position", 0))
+    elif args[0] == "-p" and args[2] == "metadata" and args[3] == "mpris:length":
+        print(int(st["players"].get(args[1], {}).get("length", 0) * 1e6))
     elif args[0] == "-p" and args[2] == "metadata":
         p = st["players"].get(args[1])
         if p is None:
             print(f"No player found with name: {args[1]}", file=sys.stderr); sys.exit(1)
-        print("\t".join([p["status"], p["artist"], p["title"], p.get("album", ""), p["url"]]))
+        fmt = args[args.index("--format") + 1] if "--format" in args else "{{title}}"
+        fields = {"status": p["status"], "artist": p["artist"], "title": p["title"], "album": p.get("album", ""),
+                  "xesam:url": p["url"], "mpris:artUrl": p.get("art", "")}
+        for k, v in fields.items(): fmt = fmt.replace("{{" + k + "}}", v)
+        print(fmt)
 else:
     sys.exit(f"fake_tool: unknown tool {tool}")

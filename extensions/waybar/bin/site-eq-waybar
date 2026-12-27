@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Waybar module for Apple Music EQ: shows what's playing and opens a rofi menu to control the EQ.
+
+  site-eq-waybar                 print one JSON status line for Waybar (custom module, return-type json)
+  site-eq-waybar menu            main rofi menu (presets, bands, preamp, volume, profiles, auto genre, playback)
+  site-eq-waybar presets         jump straight to the preset picker
+  site-eq-waybar volume +5       nudge the EQ sink volume (also -5, or an absolute 0-150)
+  site-eq-waybar art             print the current cover-art file path (for Waybar's image module), or nothing
+  site-eq-waybar playpause|next|previous
+
+It reuses the same core as the browser extension's HTTP API, so both always agree.
+"""
+import html, json, os, subprocess, sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _find_main():
+    """Locate the Apple Music EQ core (service/site_eq_core.py) and the site-eq CLI: the repo root when run from
+    extensions/waybar/bin, or an installed site-eq / the Nix package. Override with SITE_EQ_HOME=<repo folder>."""
+    roots = [os.environ.get("SITE_EQ_HOME"), os.path.join(HERE, "..", "..", ".."), os.path.join(HERE, "..", "..", "..", "libexec", "apple-music-eq"),
+             os.path.join(HERE, ".."), HERE]
+    for cli in (os.environ.get("SITE_EQ_CLI"), os.path.expanduser("~/.local/bin/site-eq")):
+        if cli and os.path.exists(cli): roots.append(os.path.join(os.path.dirname(os.path.realpath(cli)), ".."))
+    for r in filter(None, roots):
+        r = os.path.realpath(r)
+        for svc in (os.path.join(r, "service"),):
+            if os.path.isfile(os.path.join(svc, "site_eq_core.py")): return r, svc
+    return None, None
+
+
+MAIN, _svc = _find_main()
+if not _svc:
+    sys.exit("site-eq-waybar: can't find Apple Music EQ (zen-am-EQ). Install it first, or set SITE_EQ_HOME to its folder.")
+sys.path.insert(0, _svc)
+if not os.environ.get("SITE_EQ_CLI"):
+    for cand in (os.path.join(MAIN, "site-eq"), os.path.join(MAIN, "bin", "site-eq"), os.path.expanduser("~/.local/bin/site-eq")):
+        if os.path.exists(cand): os.environ["SITE_EQ_CLI"] = cand; break
+import site_eq_core as core  # noqa: E402
+
+URL_MATCH = "music.apple.com"
+BANDS = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"]
+MAX_TEXT = int(os.environ.get("SITE_EQ_WAYBAR_WIDTH", "42"))
+ICON = {"Playing": "󰝚", "Paused": "󰝚", "idle": "󰋋"}   # play/pause state is shown by the miniplayer's own button
+ROFI = os.environ.get("SITE_EQ_ROFI", "rofi")
+
+
+def rofi_theme():
+    """The bundled HyDE-following theme (override with SITE_EQ_ROFI_THEME; empty string = rofi's own default)."""
+    if "SITE_EQ_ROFI_THEME" in os.environ: return os.environ["SITE_EQ_ROFI_THEME"]
+    for cand in (os.path.join(HERE, "..", "rofi", "site-eq.rasi"), os.path.join(HERE, "rofi", "site-eq.rasi")):
+        if os.path.isfile(cand): return os.path.realpath(cand)
+    return ""
+
+
+def sh(*a):
+    try: return subprocess.run(a, capture_output=True, text=True, timeout=5).stdout
+    except Exception: return ""
+
+
+def player_ctl(*a):
+    return subprocess.run(["playerctl", *a], capture_output=True, text=True, timeout=5)
+
+
+def now_playing():
+    """The Apple Music track (playing, else paused) or None. Needs the browser's MPRIS integration."""
+    found = None
+    for p in sh("playerctl", "-l").split():
+        f = sh("playerctl", "-p", p, "metadata", "--format",
+               "{{status}}\t{{artist}}\t{{title}}\t{{album}}\t{{xesam:url}}\t{{mpris:artUrl}}").rstrip("\n").split("\t")
+        if len(f) == 6 and f[0] in ("Playing", "Paused") and URL_MATCH in f[4] and f[2]:
+            t = {"player": p, "status": f[0], "artist": f[1], "title": f[2], "album": f[3], "art": f[5]}
+            if f[0] == "Playing": return t
+            found = found or t
+    return found
+
+
+def art_path(t=None):
+    """Cover art as a local file path. Only file:// art is used: nothing is ever downloaded for it."""
+    from urllib.parse import unquote, urlparse
+    t = t or now_playing()
+    u = urlparse((t or {}).get("art", ""))
+    return unquote(u.path) if u.scheme == "file" and os.path.isfile(unquote(u.path)) else ""
+
+
+def clip(s, n):
+    return s if len(s) <= n else s[:max(1, n - 1)].rstrip() + "…"
+
+
+def fmt_db(v): return f"{v:+g} dB"
+
+
+def status():
+    t = now_playing()
+    st = core.jload("state", {"preamp_db": 0, "gains": [0] * 10})
+    auto = core.jload("auto", {})
+    applied = (auto.get("applied") or {}) if t else {}
+    vol = core.volume()
+    e = html.escape
+    if t:
+        line = clip(f'{t["artist"]} – {t["title"]}' if t["artist"] else t["title"], MAX_TEXT)
+        text = f'{ICON[t["status"]]} {e(line)}'
+        cls = [t["status"].lower()]
+        tip = [f'<b>{e(t["title"])}</b>', e(" · ".join(x for x in (t["artist"], t["album"]) if x))]
+    else:
+        text, cls, tip = f'{ICON["idle"]} EQ', ["idle"], ["Nothing playing on Apple Music"]
+    if applied: cls.append("profile")
+    tip += ["", "EQ: " + e(f'{applied["kind"]} profile “{applied["label"]}”' if applied.get("label") else
+                          ("genre preset (" + e(str(auto.get("genre"))) + ")" if applied else "manual / base")),
+            f'Preamp {fmt_db(st["preamp_db"])}' + (f" · Volume {vol}%" if vol is not None else ""),
+            "  ".join(f"{b}:{g:+g}" for b, g in zip(BANDS, st["gains"])),
+            "", "Click: EQ menu · Right: presets · Middle: play/pause · Scroll: volume"]
+    return {"text": text, "tooltip": "\n".join(tip), "class": cls, "alt": cls[0]}
+
+
+# ---------- rofi menus ----------
+def pick(prompt, items, current=None):
+    """Show a rofi list; return the chosen/typed text, or None if cancelled."""
+    args = [ROFI, "-dmenu", "-i", "-p", prompt, "-format", "s"]
+    if rofi_theme(): args += ["-theme", rofi_theme()]
+    if current in items: args += ["-selected-row", str(items.index(current))]
+    try:
+        r = subprocess.run(args, input="\n".join(items), capture_output=True, text=True)
+    except FileNotFoundError:
+        notify("rofi isn't installed"); return None
+    if r.returncode != 0: return None
+    return r.stdout.rstrip("\n") or None
+
+
+def notify(msg):
+    subprocess.run(["notify-send", "-a", "Apple Music EQ", "-t", "3000", "Apple Music EQ", msg], capture_output=True)
+
+
+def refresh():
+    subprocess.run(["pkill", "-RTMIN+8", "waybar"], capture_output=True)
+
+
+def do(m, ok=None):
+    try: core.handle(m)
+    except Exception as ex:
+        notify(str(ex)); return False
+    if ok: notify(ok)
+    refresh(); return True
+
+
+def parse_num(s, lo, hi):
+    try: v = float(s.replace("dB", "").replace("%", "").replace("−", "-").strip())
+    except (ValueError, AttributeError): return None
+    return v if lo <= v <= hi else None
+
+
+def num_menu(prompt, values, fmt, current, lo, hi):
+    items = [fmt(v) for v in values]
+    c = pick(prompt, items, fmt(current) if current in values else None)
+    if c is None: return None
+    if c in items: return values[items.index(c)]
+    v = parse_num(c, lo, hi)
+    if v is None: notify(f"{c!r} isn't a number between {lo:g} and {hi:g}")
+    return v
+
+
+def menu_presets():
+    names = list(core.jload("presets", {}))
+    c = pick("Preset", names)
+    if c: do({"cmd": "preset", "name": c})
+
+
+def menu_bands():
+    st = core.jload("state", {"gains": [0] * 10})
+    items = [f"{b:>4} Hz   {g:+g} dB" for b, g in zip(BANDS, st["gains"])]
+    c = pick("Band", items)
+    if c is None: return
+    n = items.index(c) + 1 if c in items else None
+    if not n: return
+    v = num_menu(f"{BANDS[n-1]} Hz", [x / 2 for x in range(-24, 25)], fmt_db, st["gains"][n - 1], -24, 24)
+    if v is not None: do({"cmd": "band", "n": n, "db": v})
+
+
+def menu_preamp():
+    st = core.jload("state", {"preamp_db": 0})
+    v = num_menu("Preamp", [float(x) for x in range(-12, 7)], fmt_db, float(st["preamp_db"]), -30, 12)
+    if v is not None: do({"cmd": "preamp", "db": v})
+
+
+def menu_volume():
+    v = num_menu("Volume", [float(x) for x in range(30, 151, 5)], lambda x: f"{x:g}%", float(core.volume() or 100), 0, 150)
+    if v is not None: do({"cmd": "volume", "pct": v})
+
+
+def menu_delete_profile():
+    P = core.jload("profiles", {"songs": {}, "artists": {}})
+    rows = [(f'{k}: {v.get("label", key)}', k, key) for k, g in (("song", P["songs"]), ("artist", P["artists"])) for key, v in g.items()]
+    if not rows: notify("No saved profiles"); return
+    c = pick("Delete profile", [r[0] for r in rows])
+    for label, kind, key in rows:
+        if label == c: do({"cmd": "deleteProfile", "kind": kind, "key": key}, f"Deleted {label}")
+
+
+def menu_main():
+    auto_on = bool(core.jload("settings", {}).get("auto_genre"))
+    times_on = bool(core.jload("settings", {}).get("track_times"))
+    st = core.jload("state", {"preamp_db": 0})
+    items = {
+        "Presets…": menu_presets,
+        "Bands…": menu_bands,
+        f'Preamp…  ({fmt_db(st["preamp_db"])})': menu_preamp,
+        f'Volume…  ({core.volume()}%)': menu_volume,
+        "Save profile for this song": lambda: do({"cmd": "saveProfile", "kind": "song"}, "Saved profile for this song"),
+        "Save profile for this artist": lambda: do({"cmd": "saveProfile", "kind": "artist"}, "Saved profile for this artist"),
+        "Delete a profile…": menu_delete_profile,
+        f'Auto EQ by genre: {"on → turn off" if auto_on else "off → turn on"}':
+            lambda: do({"cmd": "autoGenre", "on": not auto_on}, "Auto EQ by genre " + ("off" if auto_on else "on")),
+        f'Song length lookup (accurate times): {"on → turn off" if times_on else "off → turn on"}':
+            lambda: do({"cmd": "trackTimes", "on": not times_on},
+                       "Song length lookup off" if times_on else "Song length lookup on: artist + title go to Apple's iTunes Search API for each new song"),
+        "Reset EQ to flat": lambda: do({"cmd": "preset", "name": "flat"}),
+        "Play / pause": lambda: transport("play-pause"),
+        "Next track": lambda: transport("next"),
+        "Previous track": lambda: transport("previous"),
+    }
+    c = pick("Apple Music EQ", list(items))
+    if c in items: items[c]()
+
+
+def transport(cmd):
+    t = now_playing()
+    if not t: notify("Nothing playing on Apple Music"); return
+    player_ctl("-p", t["player"], cmd); refresh()
+
+
+def nudge_volume(arg):
+    cur = core.volume()
+    try:
+        if arg[:1] in "+-" and len(arg) > 1: v = (cur if cur is not None else 100) + int(arg)
+        else: v = int(arg)
+    except ValueError:
+        sys.exit(f"site-eq-waybar: bad volume {arg!r} (use +5, -5, or 0-150)")
+    do({"cmd": "volume", "pct": max(0, min(150, v))})
+
+
+def main(argv=None):
+    a = sys.argv[1:] if argv is None else argv
+    cmd = a[0] if a else "status"
+    if cmd == "status": print(json.dumps(status(), ensure_ascii=False), flush=True)
+    elif cmd == "art": print(art_path(), flush=True)
+    elif cmd == "menu": menu_main()
+    elif cmd == "presets": menu_presets()
+    elif cmd == "volume" and len(a) == 2: nudge_volume(a[1])
+    elif cmd in ("playpause", "play-pause"): transport("play-pause")
+    elif cmd in ("next", "previous"): transport(cmd)
+    else: sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

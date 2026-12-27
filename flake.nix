@@ -20,7 +20,7 @@
           inherit version;
           src = lib.fileset.toSource {
             root = ./.;
-            fileset = lib.fileset.unions [ ./bin ./config ./service ];
+            fileset = lib.fileset.unions [ ./bin ./config ./service ./extensions ];
           };
           nativeBuildInputs = [ pkgs.makeWrapper ];
           buildInputs = [ pkgs.python3 ];
@@ -30,6 +30,7 @@
             lib=$out/libexec/apple-music-eq
             mkdir -p $out/bin $lib $out/share/apple-music-eq
             cp bin/site-eq $lib/site-eq
+            cp -r extensions $lib/extensions
             cp -r service $lib/service
             cp -r config $out/share/apple-music-eq/config
             patchShebangs $lib
@@ -42,6 +43,18 @@
               --add-flags $lib/service/site_eq_server.py \
               --set SITE_EQ_CLI $out/bin/site-eq \
               --prefix PATH : ${lib.makeBinPath (runtimeDeps pkgs)}
+            # optional Waybar miniplayer helper (menus use rofi, notifications use libnotify)
+            makeWrapper $lib/extensions/waybar/bin/site-eq-waybar $out/bin/site-eq-waybar \
+              --set SITE_EQ_CLI $out/bin/site-eq \
+              --set SITE_EQ_HOME $lib \
+              --prefix PATH : ${lib.makeBinPath (runtimeDeps pkgs ++ [ pkgs.rofi pkgs.libnotify pkgs.procps ])}
+            # popout player: needs PyGObject + GTK3 + gtk-layer-shell typelibs
+            makeWrapper ${pkgs.python3.withPackages (ps: [ ps.pygobject3 ])}/bin/python3 $out/bin/site-eq-popup \
+              --add-flags $lib/extensions/waybar/bin/site-eq-popup \
+              --set SITE_EQ_CLI $out/bin/site-eq \
+              --set SITE_EQ_HOME $lib \
+              --prefix GI_TYPELIB_PATH : ${let gi = with pkgs; [ gtk3 gtk-layer-shell gdk-pixbuf pango harfbuzz atk glib gobject-introspection ]; in lib.makeSearchPath "lib/girepository-1.0" (map lib.getLib gi ++ map lib.getDev gi)} \
+              --prefix PATH : ${lib.makeBinPath (runtimeDeps pkgs ++ [ pkgs.rofi pkgs.libnotify pkgs.procps pkgs.grim ])}
             runHook postInstall
           '';
           meta = {
@@ -200,7 +213,7 @@
               nativeBuildInputs = [ (pkgs.python3.withPackages (ps: [ ps.pytest ])) pkgs.bash ];
               src = lib.fileset.toSource {
                 root = ./.;
-                fileset = lib.fileset.unions [ ./bin ./config ./service ./extension ./systemd ./tests/python ./pytest.ini ./install.sh ./LICENSE ./README.md ./.gitignore ./.github ./docs ];
+                fileset = lib.fileset.unions [ ./bin ./config ./service ./extension ./systemd ./tests/python ./extensions ./pytest.ini ./install.sh ./LICENSE ./README.md ./.gitignore ./.github ./docs ];
               };
             } ''
             cp -r $src source && chmod -R u+w source && cd source

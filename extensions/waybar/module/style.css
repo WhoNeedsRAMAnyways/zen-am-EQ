@@ -1,0 +1,14 @@
+/* Optional styling for the Apple Music EQ miniplayer. Uses HyDE's theme variables, so it follows your theme.
+   Add to ~/.config/waybar/user-style.css. */
+#custom-apple-music-eq,
+#custom-apple-music-eq-play,
+#custom-apple-music-eq-prev,
+#custom-apple-music-eq-next { padding: 0 8px; }
+#custom-apple-music-eq.playing { color: @wb-act-bg; }
+#custom-apple-music-eq.paused  { opacity: 0.7; }
+#custom-apple-music-eq.idle    { opacity: 0.55; }
+#custom-apple-music-eq:hover,
+#custom-apple-music-eq-play:hover,
+#custom-apple-music-eq-prev:hover,
+#custom-apple-music-eq-next:hover { background: @wb-hvr-bg; color: @wb-hvr-fg; opacity: 1; }
+#image.apple-music-eq-art { margin: 0 4px 0 8px; }

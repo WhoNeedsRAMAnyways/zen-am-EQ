@@ -69,6 +69,7 @@ def route_once(sinks_cache={}):
 
 # ---------- opt-in auto EQ by genre ----------
 SETTINGS=CFG+"/settings.json"; AUTO=CFG+"/auto.json"; GCACHE=os.environ.get("SITE_EQ_GENRE_CACHE") or os.path.expanduser("~/.cache/site-eq-genres.json")
+DCACHE=os.environ.get("SITE_EQ_DURATION_CACHE") or os.path.expanduser("~/.cache/site-eq-durations.json")
 def settings():
     try: return json.load(open(SETTINGS))
     except Exception: return {"auto_genre": False}
@@ -79,21 +80,106 @@ def now_playing(url_match):
         out=sh("playerctl","-p",p,"metadata","--format","{{status}}\t{{artist}}\t{{title}}\t{{album}}\t{{xesam:url}}").rstrip("\n").split("\t")
         if len(out)==5 and out[0]=="Playing" and url_match in out[4] and out[2]:
             return {"artist":out[1],"title":out[2],"album":out[3]}
+CLOCK=CFG+"/clock.json"
+def media_state(url_match):
+    """The Apple Music tab's player: Playing preferred over Paused. {player,status,id,pos} or None."""
+    found=None
+    for p in sh("playerctl","-l").split():
+        o=sh("playerctl","-p",p,"metadata","--format","{{status}}\t{{artist}}\t{{title}}\t{{xesam:url}}").rstrip("\n").split("\t")
+        if len(o)==4 and o[0] in ("Playing","Paused") and url_match in o[3] and o[2]:
+            m={"player":p,"status":o[0],"id":o[1]+"|"+o[2],"pos":None}
+            if o[0]=="Playing":
+                try: m["pos"]=float(sh("playerctl","-p",p,"position").strip())
+                except ValueError: pass
+                return m
+            found=found or m
+    return found
+def update_clock(url_match,now=None):
+    """Our own song clock. The browser's MPRIS position is unreliable for Apple Music (it can be stuck at 0, or run
+    across gapless songs), so time-in-song is counted here: it starts when a song is first seen and stops while paused.
+    Written to clock.json for the Waybar popout: {id, elapsed, since, mpris0, player}."""
+    now=time.time() if now is None else now
+    try: c=json.load(open(CLOCK))
+    except Exception: c={}
+    m=media_state(url_match); old=dict(c)
+    if not m:
+        if c.get("since") is not None: c["elapsed"]=c.get("elapsed",0)+now-c["since"]; c["since"]=None
+    elif m["id"]!=c.get("id"):
+        c={"id":m["id"],"player":m["player"],"mpris0":m["pos"],"elapsed":1.0 if m["status"]=="Playing" else 0.0,   # +1s: on average we notice a new song half a poll late
+           "since":now if m["status"]=="Playing" else None}
+    else:
+        if m["status"]=="Playing" and c.get("since") is None: c["since"]=now
+        elif m["status"]=="Paused" and c.get("since") is not None: c["elapsed"]=c.get("elapsed",0)+now-c["since"]; c["since"]=None
+    if c!=old:
+        try: json.dump(c,open(CLOCK,"w"))
+        except OSError: pass
 def norm(x): return re.sub(r"[^a-z0-9]+"," ",re.sub(r"\(.*?\)|\[.*?\]","",x.lower())).strip()
+def _first_artist(a): return re.split(r",|&| feat\.? | ft\.? | and ",a)[0].strip()
+def _all_artists(a): return [x for x in (norm(p) for p in re.split(r",|&| feat\.? | ft\.? | and ",a)) if x]
+def _clean_title(t): return re.sub(r"\s+-\s+.*$","",re.sub(r"\(.*?\)|\[.*?\]","",t)).strip() or t
+def _search(term,limit):
+    q=urllib.parse.urlencode({"term":term,"entity":"song","media":"music","limit":limit})
+    with urllib.request.urlopen(ITUNES+"?"+q,timeout=6) as r: return json.load(r)["results"]
+def _strict(res,t):
+    """A result whose title AND one of the credited artists match. Never a loose guess: a wrong song's length is worse than none."""
+    tt=norm(_clean_title(t["title"]))[:20]; names=_all_artists(t["artist"])
+    for x in res:
+        an=norm(x.get("artistName","")); nt=norm(_clean_title(x.get("trackName","")))
+        if tt and nt.startswith(tt) and any(a in an or an in a for a in names if a): return x
+def itunes_find(t):
+    """(strict hit or None, first result of the first query or None). Several artists or a feature credit used to make
+    the combined 'A & B Title' query return nothing, so retry with the first artist, then the title alone."""
+    first=_first_artist(t["artist"]); ct=_clean_title(t["title"]); seen=[]; first_res=None
+    for term,limit in ((f"{first} {ct}",25),(ct,50),(t["artist"]+" "+t["title"],25)):
+        if (term,limit) in [(a,b) for a,b in seen]: continue
+        seen.append((term,limit)); res=_search(term,limit)
+        if first_res is None and res: first_res=res[0]
+        hit=_strict(res,t)
+        if hit: return hit,first_res
+    return None,first_res
 def lookup_genre(t):
     key=norm(t["artist"])+"|"+norm(t["title"])
     try: cache=json.load(open(GCACHE))
     except Exception: cache={}
     if key in cache: return cache[key]
-    q=urllib.parse.urlencode({"term":t["artist"]+" "+t["title"],"entity":"song","media":"music","limit":10})
-    with urllib.request.urlopen(ITUNES+"?"+q,timeout=6) as r: res=json.load(r)["results"]
-    genre=None
-    for x in res:   # prefer a result whose title and artist both match
-        if norm(x["trackName"]).startswith(norm(t["title"])[:20]) and norm(t["artist"].split(",")[0]) in norm(x["artistName"]):
-            genre=x["primaryGenreName"]; break
-    if genre is None and res: genre=res[0]["primaryGenreName"]
+    hit,first=itunes_find(t)
+    best=hit or first
+    genre=best["primaryGenreName"] if best else None
+    _store_duration(key,hit)
     if genre: cache[key]=genre; os.makedirs(os.path.dirname(GCACHE),exist_ok=True); json.dump(cache,open(GCACHE,"w"))
     return genre
+def _dload():
+    try: return json.load(open(DCACHE))
+    except Exception: return {}
+def _store_duration(key,hit):
+    """Remember the song length from a strict iTunes hit (the browser's own length is for a multi-song timeline).
+    A miss is stored as -(time of the attempt), so it is retried after a day instead of never."""
+    ms=(hit or {}).get("trackTimeMillis")
+    d=_dload(); d[key]=round(ms/1000,1) if ms else -time.time()
+    os.makedirs(os.path.dirname(DCACHE),exist_ok=True); json.dump(d,open(DCACHE,"w"))
+def lookup_duration(t):
+    """Song length in seconds, or None. Cached; a recent miss isn't retried for a day (older versions stored 0: retried)."""
+    key=norm(t["artist"])+"|"+norm(t["title"]); v=_dload().get(key)
+    if v and v>0: return v
+    if v and v<0 and time.time()+v<86400: return None
+    hit,_=itunes_find(t)
+    _store_duration(key,hit)
+    v=_dload().get(key)
+    return v if v and v>0 else None
+def merge_duration(t,song_key,fetch=True):
+    """Add the song length to auto.json, if this song is still the current one. fetch=False only uses a length that
+    is already cached (e.g. saved by the genre lookup), so it never makes a request of its own."""
+    try:
+        if fetch: d=lookup_duration(t)
+        else:
+            d=_dload().get(norm(t["artist"])+"|"+norm(t["title"])); d=d if d and d>0 else None
+    except Exception: return
+    try: a=json.load(open(AUTO))
+    except Exception: return
+    if d and a.get("songKey")==song_key:
+        a["duration"]=d
+        try: write_auto(a)
+        except OSError: pass
 def preset_for(genre,gmap):
     m={k.lower():v for k,v in gmap["map"].items()}
     if genre.lower() in m: return m[genre.lower()]
@@ -115,19 +201,27 @@ def find_profile(t):
 def auto_tick(st):
     if time.time()-st.get("t",0)<2: return
     st["t"]=time.time()
-    gmap=load("genre_map"); t=now_playing(gmap.get("url_match","music.apple.com"))
+    gmap=load("genre_map"); update_clock(gmap.get("url_match","music.apple.com")); t=now_playing(gmap.get("url_match","music.apple.com"))
     if not t:
         if st.get("key"): st["key"]=None; write_auto({"track":None})
         return
     key=t["artist"]+"|"+t["title"]
+    if key==st.get("key") and settings().get("track_times") and st.get("dur_key")!=key:
+        st["dur_key"]=key                      # lookup switched on mid-song: fetch this song's length now
+        threading.Thread(target=merge_duration,args=(t,norm(t["artist"])+"|"+norm(t["title"])),daemon=True).start()
     if key==st.get("key") or st.get("busy"): return
     st["key"]=key
     first=re.split(r",|&| feat\.? | and ",t["artist"])[0]
     base={"track":t["title"],"artist":t["artist"],"songKey":norm(t["artist"])+"|"+norm(t["title"]),"artistKey":norm(first)}
+    want_dur=bool(settings().get("track_times"))      # its own opt-in: profiled tracks stay offline otherwise
+    if want_dur: st["dur_key"]=key
+    def dur_thread(): threading.Thread(target=merge_duration,args=(t,base["songKey"]),daemon=True).start()
     prof=find_profile(t); had=st.get("had_profile"); st["had_profile"]=bool(prof)
     if prof:                                   # 1) song / artist profile (local, no network)
         if "base" not in st: cur=state(); st["base"]={"preamp_db":cur["preamp_db"],"gains":list(cur["gains"])}
-        apply_snap(prof[1]); write_auto({**base,"applied":{"kind":prof[0],"label":prof[1].get("label","")}}); return
+        apply_snap(prof[1]); write_auto({**base,"applied":{"kind":prof[0],"label":prof[1].get("label","")}})
+        if want_dur: dur_thread()
+        return
     if had:                                    # leaving a profiled track: restore what you had before
         apply_snap(st.pop("base",None) or load("presets")["flat"])
     st.pop("base",None)
@@ -139,6 +233,7 @@ def auto_tick(st):
             g=lookup_genre(t); pr=preset_for(g,gmap) if g else None
             if pr and pr in load("presets"): apply_snap(load("presets")[pr])
             write_auto({**base,"genre":g,"preset":pr,"applied":{"kind":"genre","label":pr} if pr else None})
+            merge_duration(t,base["songKey"],fetch=want_dur)
         except Exception as e:
             st["key"]=None; write_auto({**base,"error":str(e)})
         finally: st["busy"]=False

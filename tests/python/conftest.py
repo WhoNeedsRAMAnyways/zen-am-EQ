@@ -6,7 +6,7 @@ import pytest
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 CLI_PATH = os.path.join(REPO, "bin", "site-eq")
 FAKE_TOOL = os.path.join(os.path.dirname(__file__), "fake_tool.py")
-TOOLS = ("pactl", "pw-cli", "pw-dump", "playerctl")
+TOOLS = ("pactl", "pw-cli", "pw-dump", "playerctl", "rofi", "notify-send", "pkill")
 
 DEFAULT_FAKE = {
     "sinks": [{"index": 10, "name": "alsa_default"}, {"index": 20, "name": "site_eq"}],
@@ -25,8 +25,8 @@ def sink_input(index, name, sink=10, binary="zen-bin", app="Zen"):
             "properties": {"media.name": name, "application.name": app, "application.process.binary": binary}}
 
 
-def player(artist, title, status="Playing", url="https://music.apple.com/us/library", album=""):
-    return {"status": status, "artist": artist, "title": title, "album": album, "url": url}
+def player(artist, title, status="Playing", url="https://music.apple.com/us/library", album="", art="", position=0, length=0):
+    return {"position": position, "length": length, "status": status, "artist": artist, "title": title, "album": album, "url": url, "art": art}
 
 
 class Env:
@@ -55,7 +55,7 @@ class Env:
     # ---- environment for subprocesses / in-process modules
     def env(self, **extra):
         e = dict(os.environ)
-        e.update(SITE_EQ_CONFIG=self.cfg, SITE_EQ_GENRE_CACHE=os.path.join(self.cache, "genres.json"),
+        e.update(SITE_EQ_CONFIG=self.cfg, SITE_EQ_GENRE_CACHE=os.path.join(self.cache, "genres.json"), SITE_EQ_DURATION_CACHE=os.path.join(self.cache, "durations.json"),
                  FAKE_STATE=self.state_file, FAKE_LOG=self.log_file, SITE_EQ_CLI=self.cli,
                  PATH=self.bin + os.pathsep + os.environ["PATH"])
         e.update({k: str(v) for k, v in extra.items()})
@@ -141,3 +141,42 @@ def sync_snap(se):
         json.dump(s, open(se.STATE, "w"))
     se.apply_snap = snap
     return applied
+
+
+@pytest.fixture
+def wb(env):
+    """bin/site-eq-waybar, freshly imported. rofi/notify/refresh are replaced with recorders:
+    set wb.answers to the strings rofi should 'pick' (one per menu), read wb.notes / wb.menus afterwards."""
+    sys.modules.pop("site_eq_core", None)
+    mod = _load(os.path.join(REPO, "extensions", "waybar", "bin", "site-eq-waybar"), f"site_eq_waybar_{id(env)}")
+    mod.answers, mod.notes, mod.menus, mod.refreshed = [], [], [], []
+    def pick(prompt, items, current=None):
+        mod.menus.append((prompt, list(items)))
+        return mod.answers.pop(0) if mod.answers else None
+    mod.pick = pick
+    mod.notify = mod.notes.append
+    mod.refresh = lambda: mod.refreshed.append(1)
+    yield mod
+    sys.modules.pop("site_eq_core", None)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network(monkeypatch):
+    """No test may reach the real iTunes API. Tests that exercise lookups patch urlopen themselves (their patch wins)."""
+    import urllib.request
+    real = urllib.request.urlopen
+    def guarded(req, *a, **k):
+        url = req if isinstance(req, str) else req.full_url
+        if url.startswith(("http://127.0.0.1", "http://localhost")): return real(req, *a, **k)     # our own test servers
+        raise OSError("network is disabled in tests")
+    monkeypatch.setattr(urllib.request, "urlopen", guarded)
+
+
+@pytest.fixture
+def wb_real(env):
+    """bin/site-eq-waybar with its real rofi/notify/refresh code, running against the fake rofi / notify-send / pkill."""
+    sys.modules.pop("site_eq_core", None)
+    mod = _load(os.path.join(REPO, "extensions", "waybar", "bin", "site-eq-waybar"), f"site_eq_waybar_real_{id(env)}")
+    mod.shown = lambda: open(env.log_file + ".rofi").read().split("\n")
+    yield mod
+    sys.modules.pop("site_eq_core", None)
